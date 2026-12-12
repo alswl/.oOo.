@@ -18,12 +18,12 @@ _claude_run() {
 	_ai_agent_session_run claude --settings "$cfg" "$@"
 }
 
-# zhipu: flash / pro (pro is glm-5.3; "glm-5.3-pro" does not exist)
+# Zhipu Coding Plan: Flash and flagship.
 claude-zhipu-flash() { _claude_run "$HOME/.claude/profiles/zhipu-glm.json" --model 'glm-5.3-flash[1m]' "$@" }
-claude-zhipu-pro()   { _claude_run "$HOME/.claude/profiles/zhipu-glm.json" --model 'glm-5.3' "$@" }
+claude-zhipu-pro()   { _claude_run "$HOME/.claude/profiles/zhipu-glm.json" --model 'glm-5.4[1m]' "$@" }
 
 # deepseek
-claude-deepseek-flash() { _claude_run "$HOME/.claude/profiles/deepseek.json" --model 'deepseek-v4-flash[1m]' "$@" }
+claude-deepseek-flash() { _claude_run "$HOME/.claude/profiles/deepseek.json" --model 'deepseek-flash[1m]' "$@" }
 
 # official claude via claude.ai login: needs HC, and the shell's zhipu
 # ANTHROPIC_* env must be stripped or it overrides the login
@@ -47,7 +47,7 @@ _codex_official() {
 }
 
 codex-sol() { _codex_official gpt-6.2-sol -c model_reasoning_effort=medium "$@" }
-codex-astra() { _codex_official gpt-6.2-astra -c model_reasoning_effort=medium "$@" }
+codex-astra() { _codex_official gpt-6.3-astra -c model_reasoning_effort=medium "$@" }
 codex-luna() { _codex_official gpt-6-luna -c model_reasoning_effort=high "$@" }
 codex-terra() { _codex_official gpt-6.1-terra "$@" }
 
@@ -71,7 +71,7 @@ _codex_official_chat() {
 }
 
 codex-sol-chat() { _codex_official_chat gpt-6.2-sol "$@" }
-codex-astra-chat() { _codex_official_chat gpt-6.2-astra "$@" }
+codex-astra-chat() { _codex_official_chat gpt-6.3-astra "$@" }
 codex-luna-chat() { _codex_official_chat gpt-6-luna -c model_reasoning_effort=high "$@" }
 codex-terra-chat() { _codex_official_chat gpt-6.1-terra "$@" }
 
