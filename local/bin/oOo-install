@@ -8,6 +8,8 @@
 #                                                snippets can sit next to them)
 # - .config/<app>/<file>       -> ~/.config/<app>/<file>   (per-file, so apps can
 #                                                still write logs/sockets next to them)
+# - .codex/AGENTS.md           -> ${CODEX_HOME:-~/.codex}/AGENTS.md
+# - claude/CLAUDE.md           -> ~/.claude/CLAUDE.md
 # - local/bin/*                -> ~/.local/bin/
 # - mac/<tree>                 -> $HOME/<tree>    (per-file; phoenix only links
 #                                                dist/phoenix.js)
@@ -73,15 +75,14 @@ report() { # <section-src> <section-dst>
   printf '%b' "$detail"
 }
 
-# 1. top-level dotfiles (same skip list as the README install step; .config and
-#    .zshrc.etc.d are handled per-file below instead of linked as a whole)
+# 1. top-level dotfiles (nested configuration is handled below)
 created=0 updated=0 unchanged=0 conflict=0
 detail=""
 for f in "$repo"/.[!.]*; do
   [ -e "$f" ] || continue
   name="$(basename "$f")"
   case "$name" in
-    .git|.gitignore|.DS_Store|.idea|.claude|.config|.zshrc.etc.d) continue ;;
+    .git|.gitignore|.DS_Store|.idea|.claude|.codex|.config|.zshrc.etc.d) continue ;;
   esac
   link_one "$f" "$HOME/$name"
 done
@@ -122,6 +123,22 @@ for app in "$repo"/.config/*; do
   done
 done
 report "$repo/.config" "$HOME/.config"
+
+# 2b. Codex global instructions
+codex_dir="${CODEX_HOME:-$HOME/.codex}"
+created=0 updated=0 unchanged=0 conflict=0
+detail=""
+mkdir -p "$codex_dir" || exit 1
+link_one "$repo/.codex/AGENTS.md" "$codex_dir/AGENTS.md" || exit 1
+report "$repo/.codex" "$codex_dir"
+
+# 2c. Claude global instructions
+claude_dir="$HOME/.claude"
+created=0 updated=0 unchanged=0 conflict=0
+detail=""
+mkdir -p "$claude_dir" || exit 1
+link_one "$repo/claude/CLAUDE.md" "$claude_dir/CLAUDE.md" || exit 1
+report "$repo/claude" "$claude_dir"
 
 # 3. local/bin tools
 dst="$HOME/.local/bin"

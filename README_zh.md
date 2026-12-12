@@ -127,7 +127,7 @@ git clone https://github.com/alswl/.oOo. && cd .oOo.
 # 3. 将跨平台 dotfiles 软链接进 $HOME
 #    (.[!.]* 会跳过 . 和 ..；case 守卫会跳过仓库元数据和系统文件)
 for f in .[!.]*; do
-  case "$f" in .git|.gitignore|.DS_Store|.idea|.claude) continue ;; esac
+  case "$f" in .git|.gitignore|.DS_Store|.idea|.claude|.codex) continue ;; esac
   ln -sfn "$(pwd)/$f" "$HOME/$f"
 done
 [ -e "$HOME/.gitconfig" ] || cp "$(pwd)/_.gitconfig" "$HOME/.gitconfig"
@@ -137,6 +137,10 @@ mkdir -p "$HOME/.local/bin" "$HOME/.local/etc"
 ln -s "$(pwd)"/local/bin/* "$HOME/.local/bin/"
 ln -s "$(pwd)"/local/etc/* "$HOME/.local/etc/"
 ```
+
+运行 `local/bin/oOo-install` 安装 Codex 和 Claude 的全局规则。Codex 优先使用
+`$CODEX_HOME/AGENTS.md`，默认为 `~/.codex/AGENTS.md`。Claude 使用
+`~/.claude/CLAUDE.md`。安装脚本会保留已有的独立文件。
 
 <details>
 <summary><b>macOS 额外步骤</b></summary>

@@ -134,7 +134,7 @@ git clone https://github.com/alswl/.oOo. && cd .oOo.
 # 3. Symlink cross-platform dotfiles into $HOME
 #    (.[!.]* skips . and ..; the case guard skips repository metadata and system files)
 for f in .[!.]*; do
-  case "$f" in .git|.gitignore|.DS_Store|.idea|.claude) continue ;; esac
+  case "$f" in .git|.gitignore|.DS_Store|.idea|.claude|.codex) continue ;; esac
   ln -sfn "$(pwd)/$f" "$HOME/$f"
 done
 [ -e "$HOME/.gitconfig" ] || cp "$(pwd)/_.gitconfig" "$HOME/.gitconfig"
@@ -145,9 +145,10 @@ ln -s "$(pwd)"/local/bin/* "$HOME/.local/bin/"
 ln -s "$(pwd)"/local/etc/* "$HOME/.local/etc/"
 ```
 
-To (re)link everything later — home dotfiles (`.zprofile`, `.zshrc`, ...),
-per-file `~/.config/<app>` configs (e.g. `herdr/config.toml`), and
-`~/.local/bin` — run the idempotent installer:
+Run the installer to link home dotfiles, per-file `~/.config/<app>` configs,
+scripts under `~/.local/bin`, and the global Codex and Claude instructions.
+Codex uses `$CODEX_HOME/AGENTS.md` and defaults to `~/.codex/AGENTS.md`.
+Claude uses `~/.claude/CLAUDE.md`. The installer preserves existing standalone files.
 
 ```bash
 local/bin/oOo-install
