@@ -1,9 +1,11 @@
-"""Regression checks for the installer and archive restoration."""
+"""Regression checks for installation, archive restoration, and cache cleanup."""
 
+from datetime import date
 import json
 import os
 from pathlib import Path
 import platform
+import runpy
 import shutil
 import subprocess
 import tempfile
@@ -130,6 +132,139 @@ class DotfilesTest(unittest.TestCase):
         self.assertIn("could not install link", result.stderr)
         self.assertRegex(result.stdout, r"[1-9]\d* failed")
         self.assertEqual((blocked / ".config").read_text(), "keep me\n")
+
+    def clean_fixture(self):
+        self.home = self.root / "home with spaces"
+        self.home.mkdir()
+        self.clean_log = self.root / "clean.log"
+        self.clean_snippet = self.home / ".zshrc.etc.d/clean-cache.zshrc"
+        self.clean_snippet.parent.mkdir()
+        self.clean_snippet.symlink_to(REPO / ".zshrc.etc.d/clean-cache.zshrc")
+        fake_bin = self.root / "bin"
+        for name, command in {
+            "trash": 'printf "trash %s\\n" "$1" >> "$CLEAN_LOG"\n'
+                     '[ "$1" != "${TRASH_FAIL:-}" ]',
+            "pnpm": 'printf "pnpm %s\\n" "$*" >> "$CLEAN_LOG"\nexit "${PNPM_EXIT:-0}"',
+        }.items():
+            stub = fake_bin / name
+            self.write(stub, f"#!/bin/sh\n{command}\n")
+            stub.chmod(0o755)
+        self.env.update(
+            HOME=str(self.home), PATH=f"{fake_bin}{os.pathsep}{self.env['PATH']}",
+            CLEAN_LOG=str(self.clean_log), TRASH_FAIL="",
+        )
+
+    def clean_command(self, *args, check=True):
+        return self.command(
+            "zsh", "-fc", 'OSTYPE=darwin-test; source "$1"; shift; "$@"',
+            "test-clean", self.clean_snippet, *args, check=check,
+        )
+
+    @unittest.skipUnless(shutil.which("zsh"), "zsh not installed")
+    def test_clean_codex_keeps_active_release_and_recent_sessions(self):
+        self.clean_fixture()
+        codex = self.root / "custom Codex home"
+        self.env["CODEX_HOME"] = str(codex)
+        daemon = codex / "packages/app-server-daemon"
+        releases = daemon / "releases"
+        stale, active, latest = (releases / f"{version}-darwin" for version in ("0.8.0", "0.9.0", "0.10.0"))
+        today = date.today()
+        sessions = codex / "sessions"
+        month_index = today.year * 12 + today.month - 1
+        last_year, last_month = divmod(month_index - 1, 12)
+        past_year, past_month = divmod(month_index - 2, 12)
+        past = sessions / str(past_year) / f"{past_month + 1:02}"
+        recent = sessions / str(last_year) / f"{last_month + 1:02}"
+        current = sessions / today.strftime("%Y/%m")
+        for path in (stale, active, latest, past, recent, current, past.parent / "13"):
+            path.mkdir(parents=True)
+        (daemon / "current").symlink_to(Path("releases") / active.name)
+
+        result = self.clean_command("clean-codex", "--dry-run")
+        self.assertEqual(result.stdout.splitlines(), [f"Would trash: {stale}", f"Would trash: {past}"])
+        self.assertFalse(self.clean_log.exists())
+
+        self.env["TRASH_FAIL"] = str(stale)
+        result = self.clean_command("clean-codex", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.clean_log.read_text().splitlines(), [f"trash {stale}", f"trash {past}"])
+
+    def test_clean_codex_keeps_december_when_run_in_january(self):
+        codex = self.root / "codex"
+        for relative in ("2025/11", "2025/12", "2026/01"):
+            (codex / "sessions" / relative).mkdir(parents=True)
+        script = runpy.run_path(str(REPO / ".local/bin/clean-cache.py"))
+        targets = script["codex_targets"](codex, date(2026, 1, 1))
+        self.assertEqual(targets, [codex / "sessions/2025/11"])
+
+    @unittest.skipUnless(shutil.which("zsh"), "zsh not installed")
+    def test_clean_caches_handle_depth_symlinks_and_tool_failures(self):
+        self.clean_fixture()
+        pip = self.home / "Library/Caches/pip"
+        self.write(pip / "http/.old")
+        self.write(pip / "http-v2/new cache")
+        self.write(pip / "wheels/keep")
+        result = self.clean_command("clean-pip", "--dry-run")
+        self.assertEqual(result.stdout.splitlines(), [
+            f"Would trash: {pip}/http/.old", f"Would trash: {pip}/http-v2/new cache",
+        ])
+
+        yarn = self.home / "Library/Caches/Yarn"
+        documents = self.home / "Documents"
+        self.write(documents / "keep")
+        yarn.symlink_to(documents)
+        result = self.clean_command("clean-yarn", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("redirected by a symlink", result.stderr)
+        self.assertFalse(self.clean_log.exists())
+
+        dev = self.home / "dev"
+        for relative in ("node_modules/node_modules", "one project/node_modules", ".hidden/node_modules", "org/repo/node_modules"):
+            (dev / relative).mkdir(parents=True)
+        (dev / "elsewhere").symlink_to(dev / "org/repo")
+        result = self.clean_command("clean-dev-node-modules", "--dry-run")
+        self.assertEqual(set(result.stdout.splitlines()), {
+            f"Would trash: {dev}/node_modules", f"Would trash: {dev}/one project/node_modules",
+            f"Would trash: {dev}/.hidden/node_modules",
+        })
+        self.assertIn("no cache entries", self.clean_command("clean-ws-venv").stdout)
+        self.assertFalse(self.clean_log.exists())
+
+        self.write(self.home / "Library/pnpm/global/keep")
+        self.clean_command("clean-pnpm", "--dry-run")
+        self.assertFalse(self.clean_log.exists())
+        self.env["PNPM_EXIT"] = "7"
+        self.assertEqual(self.clean_command("clean-pnpm", check=False).returncode, 7)
+        self.assertEqual(self.clean_command("clean-minikube", check=False).returncode, 127)
+        self.assertEqual(self.clean_command("clean-pip", "--typo", check=False).returncode, 2)
+        self.assertEqual(self.clean_log.read_text().splitlines(), ["pnpm store prune"])
+
+    @unittest.skipUnless(shutil.which("zsh"), "zsh not installed")
+    def test_clean_reports_invalid_or_unreadable_cache_paths(self):
+        self.clean_fixture()
+        self.write(self.home / ".npm", "this is a file\n")
+        result = self.clean_command("clean-npm-cacache", "--dry-run", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(str(self.home / ".npm/_cacache"), result.stderr)
+        self.assertEqual(result.stdout, "")
+
+        self.write(self.home / ".sbt/boot", "keep this file\n")
+        result = self.clean_command("clean-sbt-boot", "--dry-run", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Expected a real cache directory", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+        restricted = self.home / ".npminstall_tarball"
+        restricted.mkdir(mode=0)
+        try:
+            if os.geteuid() != 0:
+                result = self.clean_command("clean-npm-tarball", "--dry-run", check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(str(restricted), result.stderr)
+                self.assertEqual(result.stdout, "")
+        finally:
+            restricted.chmod(0o700)
+        self.assertFalse(self.clean_log.exists())
 
     def archive_fixture(self):
         remote = self.root / "remote"
