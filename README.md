@@ -143,35 +143,10 @@ and Claude instructions. Codex uses `$CODEX_HOME/AGENTS.md` and defaults to
 After upgrading from a checkout that used `local/`, run `.local/bin/oOo-install`
 from the repository root to repair the existing links.
 
-<details>
-<summary><b>Additional macOS steps</b></summary>
-
-```bash
-cd YOUR_REPO_PATH
-for f in mac/.[!.]*; do
-  base=${f##*/}
-  case "$base" in .DS_Store|*.swp) continue ;; esac
-  ln -sfn "$(pwd)/$f" "$HOME/$base"
-done
-ln -s "$(pwd)/mac/phoenix/dist/phoenix.js" "$HOME/.phoenix.js"
-ln -s "$(pwd)/mac/_Library/Application Support/Karabiner/private.xml" \
-  "$HOME/Library/Application Support/Karabiner/private.xml"
-ln -s "$(pwd)/mac/_config/karabiner/karabiner.json" "$HOME/.config/karabiner/karabiner.json"
-```
-
-</details>
-
-<details>
-<summary><b>Additional Linux steps</b></summary>
-
-```bash
-cd YOUR_REPO_PATH
-for f in linux/.[!.]*; do
-  ln -sfn "$(pwd)/$f" "$HOME/${f##*/}"
-done
-```
-
-</details>
+The installer selects the macOS or Linux configuration for the current
+system. On macOS, it also links the Karabiner files and installs Phoenix
+after [Phoenix has been built](mac/phoenix/README.md#build-and-install).
+Use the xbar manager below to select and install xbar plugins.
 
 ## xbar menu bar utilities
 

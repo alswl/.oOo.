@@ -83,7 +83,7 @@ Screen movement:
 ```
 npm ci
 npm run validate
-cp dist/phoenix.js $HOME/.phoenix.js
+../../.local/bin/oOo-install
 ```
 
 More details in [Windows management for hacker | Log4D](https://blog.alswl.com/2016/04/windows-management-for-hacker/)

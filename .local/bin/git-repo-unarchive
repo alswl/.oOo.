@@ -5,68 +5,139 @@ set -e
 
 DIR=$(cd "${1:-$PWD}" && pwd -P)
 JSON=$DIR/archive.json
-TMP=$DIR.unarchiving
+STAGE=$DIR.unarchiving
+CHECKOUT=$STAGE/checkout
+BACKUP=$STAGE/archive
+installed=false
 
 fail() {
-	echo "Error, $1, exited" >&2
+	printf '[git-repo-unarchive] Error: %s\n' "$1" >&2
 	exit 1
 }
 
-warn() {
-	echo "Warning, $1" >&2
+cleanup() {
+	local status=$?
+	trap - EXIT HUP INT TERM
+	if [[ -d $BACKUP && $installed == false ]]; then
+		if [[ -e $DIR || -L $DIR ]]; then
+			if [[ -e $CHECKOUT || -L $CHECKOUT ]] || ! mv -- "$DIR" "$CHECKOUT"; then
+				printf 'Could not roll back the checkout. The archive is at %s\n' "$BACKUP" >&2
+				exit 1
+			fi
+		fi
+		if ! mv -- "$BACKUP" "$DIR"; then
+			printf 'Could not move the archive back. The archive is at %s\n' "$BACKUP" >&2
+			exit 1
+		fi
+	fi
+	rm -rf -- "$STAGE" || exit 1
+	exit "$status"
 }
 
 [[ -f $JSON ]] || fail "$JSON not found"
-[[ -z $(ls -A "$DIR" | grep -vx -e README.md -e archive.json) ]] || fail "$DIR should only contain README.md and archive.json"
-[[ ! -e $TMP ]] || fail "$TMP already exists"
-
+(
+	shopt -s dotglob nullglob
+	for entry in "$DIR"/*; do
+		case "${entry##*/}" in
+			README.md|archive.json) ;;
+			*) fail "$DIR should only contain README.md and archive.json" ;;
+		esac
+	done
+)
 jq -e '.config | strings' "$JSON" > /dev/null || fail "$JSON has no config, archived by an older version"
 
 MAIN=$(jq -r '.remotes | map(.name) | if index("origin") then "origin" else .[0] end // empty' "$JSON")
 [[ $MAIN ]] || fail "no remote found in $JSON"
-MAIN_URL=$(jq -r --arg n "$MAIN" '.remotes[] | select(.name == $n) | .fetch' "$JSON")
+MAIN_URL=$(jq -er --arg name "$MAIN" '.remotes[] | select(.name == $name) | .fetch | strings' "$JSON")
+BRANCHES=$(jq -r '.branches | to_entries[] | [.key, .value] | @tsv' "$JSON")
+TAGS=$(jq -r '(.tags // {}) | to_entries[] | [.key, .value] | @tsv' "$JSON")
+WORKTREES=$(jq -r '.worktrees[]? | [.path, .commit, (.branch // "-"), (.locked | tostring)] | @tsv' "$JSON")
+HEAD_BRANCH=$(jq -r '.head.branch // empty' "$JSON")
+HEAD_COMMIT=$(jq -er '.head.commit | strings' "$JSON")
 
-git clone --origin "$MAIN" "$MAIN_URL" "$TMP"
+mkdir -- "$STAGE" || fail "could not create staging directory $STAGE"
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-# archived .git/config has the remotes, push urls, branch upstreams and other local settings
-jq -r '.config' "$JSON" > "$TMP/.git/config"
-mkdir -p "$TMP/.git/info"
-jq -r '.info.exclude // empty' "$JSON" > "$TMP/.git/info/exclude"
-jq -r '.info.attributes // empty' "$JSON" > "$TMP/.git/info/attributes"
-git -C "$TMP" fetch --all --quiet
+git clone --origin "$MAIN" -- "$MAIN_URL" "$CHECKOUT"
 
-# the clone has its own idea of the local branches, make them exactly the recorded ones
-git -C "$TMP" checkout -q --detach
+# Restore remotes, push URLs, upstreams and other local settings.
+jq -r '.config' "$JSON" > "$CHECKOUT/.git/config"
+mkdir -p "$CHECKOUT/.git/info"
+if jq -e '(.info.exclude // "") != ""' "$JSON" >/dev/null; then
+	jq -r '.info.exclude' "$JSON" > "$CHECKOUT/.git/info/exclude"
+fi
+jq -r '.info.attributes // empty' "$JSON" > "$CHECKOUT/.git/info/attributes"
+git -C "$CHECKOUT" fetch --all --tags --quiet
+
+require_commit() {
+	git -C "$CHECKOUT" cat-file -e "$1^{commit}" 2>/dev/null ||
+		fail "commit $1 for $2 is unavailable"
+}
+
+require_commit "$HEAD_COMMIT" HEAD
+git -C "$CHECKOUT" checkout --quiet --detach "$HEAD_COMMIT"
 while IFS=$'\t' read -r name commit; do
-	git -C "$TMP" update-ref "refs/heads/$name" "$commit" || warn "cannot restore branch $name at $commit"
-done < <(jq -r '.branches | to_entries[] | [.key, .value] | @tsv' "$JSON")
+	[[ $name ]] || continue
+	require_commit "$commit" "branch $name"
+	git -C "$CHECKOUT" update-ref "refs/heads/$name" "$commit"
+done <<< "$BRANCHES"
 
-BRANCH=$(jq -r '.head.branch // empty' "$JSON")
-if [[ $BRANCH ]]; then
-	git -C "$TMP" checkout -q "$BRANCH" || warn "cannot checkout branch $BRANCH"
-else
-	COMMIT=$(jq -r '.head.commit' "$JSON")
-	git -C "$TMP" checkout -q --detach "$COMMIT" || warn "cannot checkout detached HEAD at $COMMIT"
+recorded=$(jq -r '.branches | keys[]' "$JSON")
+while IFS= read -r name; do
+	[[ $name ]] || continue
+	grep -qxF -- "$name" <<< "$recorded" || git -C "$CHECKOUT" update-ref -d "refs/heads/$name"
+done < <(git -C "$CHECKOUT" for-each-ref --format='%(refname:lstrip=2)' refs/heads)
+
+while IFS=$'\t' read -r name object; do
+	[[ $name ]] || continue
+	git -C "$CHECKOUT" cat-file -e "$object^{object}" 2>/dev/null ||
+		fail "object $object for tag $name is unavailable"
+	git -C "$CHECKOUT" update-ref "refs/tags/$name" "$object"
+done <<< "$TAGS"
+
+if [[ $HEAD_BRANCH ]]; then
+	[[ $(git -C "$CHECKOUT" rev-parse --verify "refs/heads/$HEAD_BRANCH") == "$HEAD_COMMIT" ]] ||
+		fail "branch $HEAD_BRANCH does not match the archived HEAD"
+	# The checkout is already at this exact commit.
+	git -C "$CHECKOUT" symbolic-ref HEAD "refs/heads/$HEAD_BRANCH"
 fi
 
-RECORDED=$(jq -r '.branches | keys[]' "$JSON")
-for name in $(git -C "$TMP" for-each-ref --format='%(refname:short)' refs/heads); do
-	grep -qxF "$name" <<< "$RECORDED" || git -C "$TMP" branch -qD "$name"
-done
+while IFS=$'\t' read -r rel commit branch locked; do
+	[[ $rel ]] || continue
+	case "/$rel/" in
+		*//*|*/../*|*/./*|*/.git/*) fail "invalid worktree path $rel" ;;
+	esac
+	# An archived worktree path was recorded relative to the repo's real path.
+	# Refuse a checkout that now redirects any part of that path via a symlink.
+	entry="$rel"
+	while :; do
+		[[ ! -L "$CHECKOUT/$entry" ]] || fail "worktree $rel crosses a symlink at $entry"
+		[[ "$entry" == */* ]] || break
+		entry="${entry%/*}"
+	done
+	require_commit "$commit" "worktree $rel"
+	if [[ $branch != - ]]; then
+		[[ $(git -C "$CHECKOUT" rev-parse --verify "refs/heads/$branch") == "$commit" ]] ||
+			fail "branch $branch does not match the archived worktree $rel"
+	fi
+done <<< "$WORKTREES"
 
-WORKTREES=$(jq -r '.worktrees[]? | [.path, .commit, (.branch // "-"), (.locked | tostring)] | @tsv' "$JSON")
-
-rm -f "$DIR/README.md" "$JSON"
-rmdir "$DIR"
-mv "$TMP" "$DIR"
-
-# worktrees record absolute paths in .git, so add them after the repo is in place
+# Keep the original directory until all worktrees have been created at their final paths.
+mv -- "$DIR" "$BACKUP"
+mv -- "$CHECKOUT" "$DIR"
 while IFS=$'\t' read -r rel commit branch locked; do
 	[[ $rel ]] || continue
 	if [[ $branch == - ]]; then
-		git -C "$DIR" worktree add -q --detach "$DIR/$rel" "$commit" || warn "cannot restore worktree $rel at $commit"
+		git -C "$DIR" worktree add --quiet --detach -- "$DIR/$rel" "$commit"
 	else
-		git -C "$DIR" worktree add -q "$DIR/$rel" "$branch" || warn "cannot restore worktree $rel on branch $branch"
+		git -C "$DIR" worktree add --quiet -- "$DIR/$rel" "$branch"
 	fi
-	[[ $locked != true ]] || git -C "$DIR" worktree lock "$DIR/$rel"
+	if [[ $locked == true ]]; then
+		git -C "$DIR" worktree lock -- "$DIR/$rel"
+	fi
 done <<< "$WORKTREES"
+
+installed=true

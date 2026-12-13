@@ -1,0 +1,35 @@
+name: Validate
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  dotfiles:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: python3 tests/test_dotfiles.py
+
+  phoenix:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mac/phoenix
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: mac/phoenix/package-lock.json
+      - run: npm ci
+      - run: npm run validate

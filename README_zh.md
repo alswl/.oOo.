@@ -136,35 +136,9 @@ Claude 使用 `~/.claude/CLAUDE.md`。
 如果旧版仓库使用的是 `local/`，升级后在仓库根目录运行
 `.local/bin/oOo-install` 即可修复已有链接。
 
-<details>
-<summary><b>macOS 额外步骤</b></summary>
-
-```bash
-cd YOUR_REPO_PATH
-for f in mac/.[!.]*; do
-  base=${f##*/}
-  case "$base" in .DS_Store|*.swp) continue ;; esac
-  ln -sfn "$(pwd)/$f" "$HOME/$base"
-done
-ln -s "$(pwd)/mac/phoenix/dist/phoenix.js" "$HOME/.phoenix.js"
-ln -s "$(pwd)/mac/_Library/Application Support/Karabiner/private.xml" \
-  "$HOME/Library/Application Support/Karabiner/private.xml"
-ln -s "$(pwd)/mac/_config/karabiner/karabiner.json" "$HOME/.config/karabiner/karabiner.json"
-```
-
-</details>
-
-<details>
-<summary><b>Linux 额外步骤</b></summary>
-
-```bash
-cd YOUR_REPO_PATH
-for f in linux/.[!.]*; do
-  ln -sfn "$(pwd)/$f" "$HOME/${f##*/}"
-done
-```
-
-</details>
+安装脚本会自动选择当前系统的 macOS 或 Linux 配置。在 macOS 上，它还会链接
+Karabiner 配置，并在 [Phoenix 构建完成](mac/phoenix/README.md#build-and-install)后
+链接构建产物。xbar 插件由下文的管理工具单独选择和安装。
 
 ## xbar 菜单栏工具
 

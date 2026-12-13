@@ -160,7 +160,7 @@ for record in ${WT_RECORDS[@]+"${WT_RECORDS[@]}"}; do
 done
 # name -> commit map of the given ref namespace
 refs_json() {
-	git -C "$DIR" for-each-ref --format='%(refname:short) %(objectname)' "$1" |
+	git -C "$DIR" for-each-ref --format='%(refname:lstrip=2) %(objectname)' "$1" |
 		jq -R 'split(" ") | {(.[0]): .[1]}' | jq -s 'add // {}'
 }
 JSON=$(jq -n \

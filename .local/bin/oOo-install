@@ -1,198 +1,158 @@
 #!/usr/bin/env bash
-
-# .oOo. repo tool: (re)link everything the repo installs (run by the
-# oOo-install alias in .zshrc). Idempotent.
-#
-# - top-level dotfiles (.[!.]*) -> $HOME/         (.zprofile, .zshrc, .tmux.conf, ...)
-# - .zshrc.etc.d/*             -> ~/.zshrc.etc.d/*  (per-file, so machine-local
-#                                                snippets can sit next to them)
-# - .config/<app>/<file>       -> ~/.config/<app>/<file>   (per-file, so apps can
-#                                                still write logs/sockets next to them)
-# - .codex/AGENTS.md           -> ${CODEX_HOME:-~/.codex}/AGENTS.md
-# - claude/CLAUDE.md           -> ~/.claude/CLAUDE.md
-# - .local/{bin,etc}/*         -> ~/.local/{bin,etc}/
-# - mac/<tree>                 -> $HOME/<tree>    (per-file; phoenix only links
-#                                                dist/phoenix.js)
-# - _.gitconfig                -> $HOME/.gitconfig (copy at init; an existing
-#                                                file is kept — name/email
-#                                                live there)
-#
-# Repo location is derived from this script's own path (follow symlinks), so it
-# works no matter where the repo is cloned.
-#
-# Anything already at the target name that we don't own is kept (`!` conflict):
-# a real file/dir, or a symlink pointing elsewhere (e.g. ~/.config/kitty/theme.conf
-# -> ./kitty-themes/...). Only links into this repo get relinked. Links into the
-# repo whose source was removed are reported (`-` stale), never deleted.
-
+# Install tracked dotfiles into HOME. Keep user-owned files and report failures.
 set -u
 
-self="$(readlink -f "${BASH_SOURCE[0]}")" || {
-  echo "oOo-install: cannot resolve script path: ${BASH_SOURCE[0]}" >&2
-  exit 1
-}
-src="$(cd "$(dirname "$self")" && pwd)"   # repo/.local/bin
-repo="$(dirname "$(dirname "$src")")"
-[ -d "$repo" ] || {
-  echo "oOo-install: .oOo. repo not found: $repo" >&2
-  exit 1
+self="$(readlink -f "${BASH_SOURCE[0]}")" || exit 1
+repo="${self%/.local/bin/oOo-install}"
+case "$(uname -s)" in
+  Darwin) platform=mac ;;
+  Linux) platform=linux ;;
+  *) platform= ;;
+esac
+
+tracked="$(mktemp)" || exit 1
+trap 'rm -f "$tracked"' EXIT
+git -C "$repo" ls-files --cached --deduplicate -z > "$tracked" || exit 1
+
+linked=0
+unchanged=0
+conflicts=0
+failures=0
+
+failed() {
+  printf '    x  %s (%s)\n' "$1" "$2" >&2
+  failures=$((failures + 1))
 }
 
-link_one() { # <source> <target> [legacy source]
-  local want="$1" cur="$2" legacy="${3-}" target
-  if [ -L "$cur" ]; then
-    target="$(readlink "$cur")"
-    if [ "$target" = "$want" ]; then
+link_one() { # source, destination, optional source before the .local rename
+  local source="$1" dest="$2" legacy="${3-}" target mark='+'
+  if [[ ! -e "$source" ]]; then
+    failed "$source" 'source is missing'
+    return
+  fi
+  if [[ -L "$dest" ]]; then
+    target="$(readlink "$dest")"
+    if [[ "$target" == "$source" ]]; then
       unchanged=$((unchanged + 1))
       return
     fi
-    if [[ "$target" == "$legacy" || "$(readlink -f "$cur")" == "$repo/"* ]]; then
-      updated=$((updated + 1))
-      detail="${detail}    ~  ${cur#"$HOME"/}  (was -> $target)\n"
+    if [[ "$target" == "$legacy" || "$(readlink -f "$dest")" == "$repo/"* ]]; then
+      mark='~'
     else
-      conflict=$((conflict + 1))
-      detail="${detail}    !  ${cur#"$HOME"/}  kept existing link -> $target\n"
+      printf '    !  %s (kept existing link -> %s)\n' "$dest" "$target"
+      conflicts=$((conflicts + 1))
       return
     fi
-  elif [ -e "$cur" ]; then
-    conflict=$((conflict + 1))
-    detail="${detail}    !  ${cur#"$HOME"/}  kept existing real file\n"
+  elif [[ -e "$dest" ]]; then
+    if [[ "$dest" -ef "$source" ]]; then
+      unchanged=$((unchanged + 1))
+      return
+    fi
+    printf '    !  %s (kept existing file)\n' "$dest"
+    conflicts=$((conflicts + 1))
     return
-  else
-    created=$((created + 1))
-    detail="${detail}    +  ${cur#"$HOME"/}\n"
   fi
-  ln -sfn "$want" "$cur"
+  if mkdir -p -- "${dest%/*}" && ln -sfn -- "$source" "$dest"; then
+    printf '    %s  %s\n' "$mark" "$dest"
+    linked=$((linked + 1))
+  else
+    failed "$dest" 'could not install link'
+  fi
 }
 
-report() { # <section-src> <section-dst>
-  echo "$1 -> $2"
-  echo "  before: ${unchanged} ok, ${updated} mislinked, ${created} missing, ${conflict} conflict"
-  echo "  after : $((created + updated + unchanged)) linked"
-  [ -n "$detail" ] || detail="    (nothing to do)\n"
-  printf '%b' "$detail"
-}
-
-# 1. top-level dotfiles (nested configuration is handled below)
-created=0 updated=0 unchanged=0 conflict=0
-detail=""
-for f in "$repo"/.[!.]*; do
-  [ -e "$f" ] || continue
-  name="$(basename "$f")"
-  case "$name" in
-    .git|.gitignore|.DS_Store|.idea|.claude|.codex|.config|.local|.zshrc.etc.d) continue ;;
-  esac
-  link_one "$f" "$HOME/$name"
+# Convert the two historical whole-directory links before installing their files.
+# The source directories in the checkout are left intact.
+for dir in .zshrc.etc.d .config; do
+  dest="$HOME/$dir"
+  old="$repo/$dir"
+  [[ "$dir" != .config ]] || old="$repo/linux/.config"
+  if [[ -L "$dest" && "$(readlink -f "$dest")" == "$old" ]]; then
+    target="$(readlink "$dest")"
+    if ! unlink "$dest"; then
+      failed "$dest" 'could not remove the legacy link'
+      exit 1
+    fi
+    if ! mkdir -- "$dest"; then
+      ln -s -- "$target" "$dest" || true
+      failed "$dest" 'could not create the configuration directory'
+      exit 1
+    fi
+  fi
 done
-report "$repo" "$HOME"
 
-# 1b. .zshrc.etc.d: real dir, files linked one by one. A legacy whole-dir link
-#     into this repo is replaced by the real dir (the link itself is ours).
-etc="$HOME/.zshrc.etc.d"
-if [ -L "$etc" ]; then
-  case "$(readlink -f "$etc")" in
-    "$repo"/*) rm "$etc" ;;
-  esac
+if [[ -L "$HOME/.zshrc.etc.d" ]]; then
+  printf '    !  %s (kept existing directory link)\n' "$HOME/.zshrc.etc.d"
+  conflicts=$((conflicts + 1))
 fi
-created=0 updated=0 unchanged=0 conflict=0
-detail=""
-if [ -L "$etc" ]; then
-  conflict=1
-  detail="    !  .zshrc.etc.d  kept existing link -> $(readlink "$etc")\n"
-else
-  mkdir -p "$etc"
-  for f in "$repo"/.zshrc.etc.d/*.zshrc; do
-    [ -e "$f" ] || continue
-    link_one "$f" "$etc/$(basename "$f")"
-  done
-fi
-report "$repo/.zshrc.etc.d" "$etc"
 
-# 2. .config apps: real dir in ~/.config/<app>/, files linked one by one
-created=0 updated=0 unchanged=0 conflict=0
-detail=""
-for app in "$repo"/.config/*; do
-  [ -d "$app" ] || continue
-  name="$(basename "$app")"
-  mkdir -p "$HOME/.config/$name"
-  for f in "$app"/* "$app"/.[!.]*; do
-    [ -e "$f" ] || continue
-    link_one "$f" "$HOME/.config/$name/$(basename "$f")"
-  done
-done
-report "$repo/.config" "$HOME/.config"
-
-# 2b. Codex global instructions
 codex_dir="${CODEX_HOME:-$HOME/.codex}"
-created=0 updated=0 unchanged=0 conflict=0
-detail=""
-mkdir -p "$codex_dir" || exit 1
-link_one "$repo/.codex/AGENTS.md" "$codex_dir/AGENTS.md" || exit 1
-report "$repo/.codex" "$codex_dir"
+# A relative CODEX_HOME is relative to the caller's working directory.
+[[ "$codex_dir" == /* ]] || codex_dir="$PWD/$codex_dir"
 
-# 2c. Claude global instructions
-claude_dir="$HOME/.claude"
-created=0 updated=0 unchanged=0 conflict=0
-detail=""
-mkdir -p "$claude_dir" || exit 1
-link_one "$repo/claude/CLAUDE.md" "$claude_dir/CLAUDE.md" || exit 1
-report "$repo/claude" "$claude_dir"
+while IFS= read -r -d '' path; do
+  legacy=
+  case "$path" in
+    .gitignore|.github/*|.specify/*) continue ;;
+    .zshrc.etc.d/*)
+      [[ ! -L "$HOME/.zshrc.etc.d" ]] || continue
+      dest="$HOME/$path"
+      ;;
+    .codex/AGENTS.md) dest="$codex_dir/AGENTS.md" ;;
+    claude/CLAUDE.md) dest="$HOME/.claude/CLAUDE.md" ;;
+    .local/bin/*|.local/etc/*)
+      dest="$HOME/$path"
+      legacy="$repo/${path#.}"
+      ;;
+    mac/phoenix/*|mac/Library/Application\ Support/xbar/*) continue ;;
+    mac/*)
+      [[ "$platform" == mac ]] || continue
+      rel="${path#mac/}"
+      case "$rel" in
+        *.template|*.disabled) continue ;;
+        _Library/*) rel="${rel#_}" ;;
+        _config/*) rel=".${rel#_}" ;;
+        _*) continue ;;
+      esac
+      dest="$HOME/$rel"
+      ;;
+    linux/*)
+      [[ "$platform" == linux ]] || continue
+      dest="$HOME/${path#linux/}"
+      ;;
+    .*) dest="$HOME/$path" ;;
+    *) continue ;;
+  esac
+  if [[ "${path##*/}" == .gitkeeper ]]; then
+    mkdir -p -- "${dest%/*}" || failed "${dest%/*}" 'could not create directory'
+  else
+    link_one "$repo/$path" "$dest" "$legacy"
+  fi
+done < "$tracked"
 
-# 3. .local tools and configuration, including links from before the rename.
+if [[ "$platform" == mac && -f "$repo/mac/phoenix/dist/phoenix.js" ]]; then
+  link_one "$repo/mac/phoenix/dist/phoenix.js" "$HOME/.phoenix.js"
+fi
+
 for part in bin etc; do
-  local_src="$repo/.local/$part"
-  legacy_src="$repo/local/$part"
-  dst="$HOME/.local/$part"
-  mkdir -p "$dst" || exit 1
-  created=0 updated=0 unchanged=0 conflict=0
-  detail=""
-  for f in "$local_src"/*; do
-    [ -e "$f" ] || continue
-    name="${f##*/}"
-    link_one "$f" "$dst/$name" "$legacy_src/$name" || exit 1
-  done
-
-  report "$local_src" "$dst"
-  for l in "$dst"/*; do
-    [ -L "$l" ] && [ ! -e "$l" ] || continue
-    tgt="$(readlink "$l")"
-    case "$tgt" in
-      "$local_src"/*|"$legacy_src"/*)
-        printf '    -  %s  (stale link retained)\n' "${l##*/}"
+  for link in "$HOME/.local/$part"/*; do
+    [[ -L "$link" && ! -e "$link" ]] || continue
+    case "$(readlink "$link")" in
+      "$repo/.local/$part/"*|"$repo/local/$part/"*)
+        printf '    -  %s (stale link retained)\n' "$link"
         ;;
     esac
   done
 done
 
-# 4. mac/ platform tree: real dirs on the way, final files linked one by one —
-#    apps keep writing their own state next to the links (xbar settings, etc).
-#    Samples and disabled entries stay out of the way; the phoenix project is
-#    source, only its built dist/phoenix.js gets linked; legacy underscore
-#    dirs (_config, _Library) predate the convention and are not auto-linked.
-created=0 updated=0 unchanged=0 conflict=0
-detail=""
-while IFS= read -r rel; do
-  [ -n "$rel" ] || continue
-  case "$(basename "$rel")" in .DS_Store|*.template|*.disabled) continue ;; esac
-  case "$rel" in
-    phoenix/*|_*|_*/*|Library/Application\ Support/xbar/plugins.toml|Library/Application\ Support/xbar/plugins|Library/Application\ Support/xbar/plugins/*) continue ;;
-  esac
-  mkdir -p "$HOME/$(dirname "$rel")"
-  link_one "$repo/mac/$rel" "$HOME/$rel"
-done < <(cd "$repo/mac" && find . -type f | sed 's|^\./||')
-if [ -f "$repo/mac/phoenix/dist/phoenix.js" ]; then
-  link_one "$repo/mac/phoenix/dist/phoenix.js" "$HOME/.phoenix.js"
-fi
-report "$repo/mac" "$HOME"
-
-# 5. _.gitconfig: seed at init only — a real ~/.gitconfig is user-owned
-#    (name/email live there), so an existing file is kept as is.
-echo "$repo/_.gitconfig -> $HOME/.gitconfig"
-if [ -e "$HOME/.gitconfig" ]; then
-  echo "    !  .gitconfig  kept existing file"
+# Seed the template once, preserving an existing file or link.
+if [[ -e "$HOME/.gitconfig" || -L "$HOME/.gitconfig" ]]; then
+  printf '    !  %s (kept existing Git config)\n' "$HOME/.gitconfig"
+elif cp -n -- "$repo/_.gitconfig" "$HOME/.gitconfig"; then
+  printf '    +  %s\n' "$HOME/.gitconfig"
 else
-  cp "$repo/_.gitconfig" "$HOME/.gitconfig"
-  echo "    +  .gitconfig"
+  failed "$HOME/.gitconfig" 'could not copy Git config'
 fi
 
-# vim: set ft=sh:
+printf '%d linked, %d already current, %d conflicts kept, %d failed\n' \
+  "$linked" "$unchanged" "$conflicts" "$failures"
+(( failures == 0 ))
