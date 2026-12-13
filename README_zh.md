@@ -28,7 +28,7 @@
 | `.zshrc.etc.d/` | 模块化 zsh 片段，按需 source（Docker、Kubernetes、secrets 等） |
 | `mac/`          | 仅 macOS：Phoenix、Karabiner、LaunchAgents 和 App 支持文件   |
 | `linux/`        | 仅 Linux 的 dotfiles                                        |
-| `local/bin/`    | 约 110 个自用脚本，参见[工具箱](#工具箱)                    |
+| `.local/bin/`    | 约 110 个自用脚本，参见[工具箱](#工具箱)                    |
 | `archived/`     | 退役配置，留档参考                                          |
 
 ## 配置
@@ -50,7 +50,7 @@ mjolnir、slate 和 amethyst（→ Phoenix）。
 
 ## 工具箱
 
-`local/bin/` 里攒了一百多个小脚本，是整套工作流的黏合剂。下面挑几个有特色的介绍。
+`.local/bin/` 里攒了一百多个小脚本，是整套工作流的黏合剂。下面挑几个有特色的介绍。
 
 ### Markdown 与剪贴板互转
 
@@ -109,7 +109,7 @@ mjolnir、slate 和 amethyst（→ Phoenix）。
 | `trash-put`                    | 用 macOS `trash` 实现 `trash-put`           |
 | `iterm2-{recv,send}-zmodem.sh` | 在 iTerm2 中使用 `rz` / `sz`                |
 
-> 完整清单就是一句 `ls local/bin/`，每个脚本都短小、自解释。
+> 完整清单就是一句 `ls .local/bin/`，每个脚本都短小、自解释。
 
 ## 安装
 
@@ -124,23 +124,17 @@ git clone https://github.com/zsh-users/zsh-autosuggestions \
 cd YOUR_REPO_PARENT_PATH
 git clone https://github.com/alswl/.oOo. && cd .oOo.
 
-# 3. 将跨平台 dotfiles 软链接进 $HOME
-#    (.[!.]* 会跳过 . 和 ..；case 守卫会跳过仓库元数据和系统文件)
-for f in .[!.]*; do
-  case "$f" in .git|.gitignore|.DS_Store|.idea|.claude|.codex) continue ;; esac
-  ln -sfn "$(pwd)/$f" "$HOME/$f"
-done
-[ -e "$HOME/.gitconfig" ] || cp "$(pwd)/_.gitconfig" "$HOME/.gitconfig"
-
-# 4. 链接自用脚本
-mkdir -p "$HOME/.local/bin" "$HOME/.local/etc"
-ln -s "$(pwd)"/local/bin/* "$HOME/.local/bin/"
-ln -s "$(pwd)"/local/etc/* "$HOME/.local/etc/"
+# 3. 安装
+.local/bin/oOo-install
 ```
 
-运行 `local/bin/oOo-install` 安装 Codex 和 Claude 的全局规则。Codex 优先使用
-`$CODEX_HOME/AGENTS.md`，默认为 `~/.codex/AGENTS.md`。Claude 使用
-`~/.claude/CLAUDE.md`。安装脚本会保留已有的独立文件。
+安装脚本会链接主目录的 dotfiles、`~/.config/<app>` 下的配置、
+`~/.local/{bin,etc}` 下的自用脚本和配置，以及 Codex 和 Claude 的全局规则。
+Codex 优先使用 `$CODEX_HOME/AGENTS.md`，默认为 `~/.codex/AGENTS.md`。
+Claude 使用 `~/.claude/CLAUDE.md`。
+
+如果旧版仓库使用的是 `local/`，升级后在仓库根目录运行
+`.local/bin/oOo-install` 即可修复已有链接。
 
 <details>
 <summary><b>macOS 额外步骤</b></summary>
@@ -203,7 +197,7 @@ done
 brew install --cask xbar
 brew install gost
 
-local/bin/xbar-plugins-mgr.py sync
+.local/bin/xbar-plugins-mgr.py sync
 ```
 
 启用状态位于带注释的 TOML 文件
@@ -220,8 +214,8 @@ local/bin/xbar-plugins-mgr.py sync
 `status` 查看链接状态，`-n` 预览同步结果。
 
 ```bash
-local/bin/xbar-plugins-mgr.py sync --repo /path/to/dotfiles-extends-ali
-local/bin/xbar-plugins-mgr.py status --repo /path/to/dotfiles-extends-ali
+.local/bin/xbar-plugins-mgr.py sync --repo /path/to/dotfiles-extends-ali
+.local/bin/xbar-plugins-mgr.py status --repo /path/to/dotfiles-extends-ali
 ```
 
 `gost-claude` 还需要在插件旁创建一份本地配置：

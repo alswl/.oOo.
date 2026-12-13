@@ -52,7 +52,7 @@ Configuration MUST be organized in layered, composable units rather than monolit
 - Shell configuration MUST use `.zshrc.etc.d/` drop-in pattern for feature-specific extensions.
 - Platform-specific configuration MUST reside in dedicated directories (`mac/`, `linux/`), not guarded by inline conditionals in shared files.
 - New tool configurations SHOULD follow XDG Base Directory specification (`.config/<tool>/`) when the tool supports it.
-- Each script in `local/bin/` MUST serve a single, well-defined purpose.
+- Each script in `.local/bin/` MUST serve a single, well-defined purpose.
 
 **Rationale:** Modularity enables selective activation, simplifies debugging, and allows platform-specific configuration without polluting shared files.
 

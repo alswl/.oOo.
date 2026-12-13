@@ -627,9 +627,9 @@ alias rlmssql='rlwrap -n -i -a -c -S "mssql> " -f $HOME_LOCAL_PATH/etc/mssql_bin
 alias rlscheme='rlwrap -i -r -c -f $HOME_LOCAL_PATH/etc/mit_scheme_bindings.txt scheme'
 alias rllua='rlwrap -i -r -c -a lua'
 
-# (re)link repo into $HOME: dotfiles (.zprofile etc.) + ~/.config/<app> files + local/bin
+# (re)link repo into $HOME: dotfiles, ~/.config apps, and ~/.local files
 # resolve repo dir from the sourced .zshrc real path, not a hardcoded clone location
-alias oOo-install="${${(%):-%x}:A:h}/local/bin/oOo-install"
+alias oOo-install="${${(%):-%x}:A:h}/.local/bin/oOo-install"
 
 # Hash Alias
 #hash -d WWW="/srv/http/" # use http instead

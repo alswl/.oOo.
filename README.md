@@ -31,7 +31,7 @@ choices legible.
 | `.zshrc.etc.d/` | Modular zsh snippets sourced as needed (Docker, Kubernetes, secrets, etc.) |
 | `mac/`          | macOS-only files: Phoenix, Karabiner, LaunchAgents, and app support files |
 | `linux/`        | Linux-only dotfiles                                                      |
-| `local/bin/`    | Around 110 personal scripts; see [Toolbox](#toolbox)                     |
+| `.local/bin/`    | Around 110 personal scripts; see [Toolbox](#toolbox)                     |
 | `archived/`     | Retired configurations kept for reference                               |
 
 ## Configurations
@@ -54,7 +54,7 @@ Superseded and archived: Xmodmap (replaced by Ergodox), xmonad and xmobar
 
 ## Toolbox
 
-`local/bin/` contains more than a hundred small scripts that glue the workflow
+`.local/bin/` contains more than a hundred small scripts that glue the workflow
 together. Here are a few highlights.
 
 ### Markdown and clipboard conversion
@@ -115,7 +115,7 @@ and WeRead.
 | `trash-put`                  | Implement `trash-put` with the macOS `trash` command          |
 | `iterm2-{recv,send}-zmodem.sh` | Use `rz` and `sz` in iTerm2                                 |
 
-> The full inventory is one `ls local/bin/` away. Each script is small and
+> The full inventory is one `ls .local/bin/` away. Each script is small and
 > self-explanatory.
 
 ## Installation
@@ -131,28 +131,17 @@ git clone https://github.com/zsh-users/zsh-autosuggestions \
 cd YOUR_REPO_PARENT_PATH
 git clone https://github.com/alswl/.oOo. && cd .oOo.
 
-# 3. Symlink cross-platform dotfiles into $HOME
-#    (.[!.]* skips . and ..; the case guard skips repository metadata and system files)
-for f in .[!.]*; do
-  case "$f" in .git|.gitignore|.DS_Store|.idea|.claude|.codex) continue ;; esac
-  ln -sfn "$(pwd)/$f" "$HOME/$f"
-done
-[ -e "$HOME/.gitconfig" ] || cp "$(pwd)/_.gitconfig" "$HOME/.gitconfig"
-
-# 4. Link personal scripts
-mkdir -p "$HOME/.local/bin" "$HOME/.local/etc"
-ln -s "$(pwd)"/local/bin/* "$HOME/.local/bin/"
-ln -s "$(pwd)"/local/etc/* "$HOME/.local/etc/"
+# 3. Install
+.local/bin/oOo-install
 ```
 
-Run the installer to link home dotfiles, per-file `~/.config/<app>` configs,
-scripts under `~/.local/bin`, and the global Codex and Claude instructions.
-Codex uses `$CODEX_HOME/AGENTS.md` and defaults to `~/.codex/AGENTS.md`.
-Claude uses `~/.claude/CLAUDE.md`. The installer preserves existing standalone files.
+The installer links home dotfiles, per-file `~/.config/<app>` configs,
+scripts and configuration under `~/.local/{bin,etc}`, and the global Codex
+and Claude instructions. Codex uses `$CODEX_HOME/AGENTS.md` and defaults to
+`~/.codex/AGENTS.md`. Claude uses `~/.claude/CLAUDE.md`.
 
-```bash
-local/bin/oOo-install
-```
+After upgrading from a checkout that used `local/`, run `.local/bin/oOo-install`
+from the repository root to repair the existing links.
 
 <details>
 <summary><b>Additional macOS steps</b></summary>
@@ -218,7 +207,7 @@ link the plugins:
 brew install --cask xbar
 brew install gost
 
-local/bin/xbar-plugins-mgr.py sync
+.local/bin/xbar-plugins-mgr.py sync
 ```
 
 Enablement lives in the commented TOML file
@@ -237,8 +226,8 @@ additional `--repo` argument. Use `status` to inspect the links and `-n` to
 preview a sync.
 
 ```bash
-local/bin/xbar-plugins-mgr.py sync --repo /path/to/dotfiles-extends-ali
-local/bin/xbar-plugins-mgr.py status --repo /path/to/dotfiles-extends-ali
+.local/bin/xbar-plugins-mgr.py sync --repo /path/to/dotfiles-extends-ali
+.local/bin/xbar-plugins-mgr.py status --repo /path/to/dotfiles-extends-ali
 ```
 
 For `gost-claude`, create its local configuration beside the plugin:
