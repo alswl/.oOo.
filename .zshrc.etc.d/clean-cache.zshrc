@@ -7,7 +7,8 @@ if [[ "$OSTYPE" == darwin* ]]; then
 
   typeset -g _clean_cache_script="${${(%):-%x}:A:h:h}/.local/bin/clean-cache.py"
 
-  function clean-homebrew clean-coursier clean-pip clean-yarn \
+  function clean-homebrew clean-coursier clean-pip clean-yarn clean-go-build \
+      clean-jetbrains clean-jetbrains-support \
       clean-npm-cacache clean-pnpm clean-sbt-boot clean-npm-tarball \
       clean-dev-go-pkg-mod clean-dev-node-modules clean-dev-venv clean-ws-go-pkg-mod \
       clean-ws-node-modules clean-ws-venv clean-m2 clean-lima clean-codex {

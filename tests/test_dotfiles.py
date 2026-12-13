@@ -266,6 +266,61 @@ class DotfilesTest(unittest.TestCase):
             restricted.chmod(0o700)
         self.assertFalse(self.clean_log.exists())
 
+    @unittest.skipUnless(shutil.which("zsh"), "zsh not installed")
+    def test_clean_go_build_only_selects_recognized_artifact_buckets(self):
+        self.clean_fixture()
+        cache = self.home / "Library/Caches/go-build"
+        self.write(cache / "01" / ("01" + "a" * 62 + "-a"))
+        self.write(cache / "02" / ("02" + "b" * 62 + "-d"))
+        self.write(cache / "02/keep")
+        self.write(cache / "README")
+        self.write(cache / "fuzz/example")
+        (cache / "03").symlink_to(cache / "01")
+        (cache / "04").mkdir()
+        (cache / "04" / ("04" + "c" * 62 + "-d")).symlink_to(cache / "README")
+
+        result = self.clean_command("clean-go-build", "--dry-run")
+        self.assertEqual(result.stdout.splitlines(), [f"Would trash: {cache}/01"])
+        self.assertFalse(self.clean_log.exists())
+        self.clean_command("clean-go-build")
+        self.assertEqual(self.clean_log.read_text().splitlines(), [f"trash {cache}/01"])
+
+    @unittest.skipUnless(shutil.which("zsh"), "zsh not installed")
+    def test_clean_jetbrains_keeps_latest_version_per_product(self):
+        self.clean_fixture()
+        cache = self.home / "Library/Caches/JetBrains"
+        for name in (
+            "DataGrip2025.3", "DataGrip2026.2", "DataGrip2026.10",
+            "IntelliJIdea2026.2", "IntelliJIdea2026.2.1", "IdeaIC2024.2",
+            "Daemon", "acp-agents",
+        ):
+            (cache / name).mkdir(parents=True)
+        (cache / "DataGrip2026.1").symlink_to(cache / "DataGrip2025.3")
+        self.write(cache / "DataGrip2026.11")
+        expected = [cache / name for name in ("DataGrip2025.3", "DataGrip2026.2", "IntelliJIdea2026.2")]
+
+        result = self.clean_command("clean-jetbrains", "--dry-run")
+        self.assertEqual(result.stdout.splitlines(), [f"Would trash: {path}" for path in expected])
+        self.assertFalse(self.clean_log.exists())
+        self.clean_command("clean-jetbrains")
+        self.assertEqual(self.clean_log.read_text().splitlines(), [f"trash {path}" for path in expected])
+
+    @unittest.skipUnless(shutil.which("zsh"), "zsh not installed")
+    def test_clean_jetbrains_support_selects_only_old_versioned_settings(self):
+        self.clean_fixture()
+        support = self.home / "Library/Application Support/JetBrains"
+        old = support / "DataGrip2026.2"
+        for directory in (old, support / "DataGrip2026.3", support / "IntelliJIdea2026.2", support / "consentOptions"):
+            self.write(directory / "options/settings.xml")
+        self.write(self.home / "Library/Caches/JetBrains/DataGrip2026.1/cache")
+        self.write(self.home / "Library/Caches/JetBrains/DataGrip2026.3/cache")
+
+        result = self.clean_command("clean-jetbrains-support", "--dry-run")
+        self.assertEqual(result.stdout.splitlines(), [f"Would trash: {old}"])
+        self.assertFalse(self.clean_log.exists())
+        self.clean_command("clean-jetbrains-support")
+        self.assertEqual(self.clean_log.read_text().splitlines(), [f"trash {old}"])
+
     def archive_fixture(self):
         remote = self.root / "remote"
         self.command("git", "init", "--quiet", "-b", "main", remote)

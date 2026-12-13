@@ -32,8 +32,16 @@ WORKSPACE_CACHES = {
     "clean-ws-node-modules": ("ws", "node_modules"),
     "clean-ws-venv": ("ws", ".venv"),
 }
-COMMANDS = set(CACHE_CONTENTS) | set(WHOLE_CACHES) | set(WORKSPACE_CACHES) | {"clean-codex", "clean-pnpm"}
+JETBRAINS_DIRECTORIES = {
+    "clean-jetbrains": "Library/Caches/JetBrains",
+    "clean-jetbrains-support": "Library/Application Support/JetBrains",
+}
+COMMANDS = set(CACHE_CONTENTS) | set(WHOLE_CACHES) | set(WORKSPACE_CACHES) | set(JETBRAINS_DIRECTORIES) | {
+    "clean-codex", "clean-go-build", "clean-pnpm",
+}
 RELEASE_NAME = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+-[a-zA-Z0-9_-]+")
+GO_CACHE_ENTRY = re.compile(r"[0-9a-f]{64}-[ad]")
+JETBRAINS_VERSION = re.compile(r"([A-Za-z][A-Za-z0-9_-]*?)(20[0-9]{2}(?:\.[0-9]+)+)")
 
 
 def check_directory(directory, base):
@@ -79,6 +87,41 @@ def codex_targets(base, today):
                 if (int(year.name), int(month.name)) < cutoff:
                     targets.append(month)
     return targets
+
+
+def go_build_targets(base):
+    targets = []
+    for shard in entries(base / "Library/Caches/go-build", base):
+        if not re.fullmatch(r"[0-9a-f]{2}", shard.name) or not real_directory(shard):
+            continue
+        # Move complete cache buckets to Trash so their contents remain recoverable.
+        # Leave buckets containing any unrecognized entries in place.
+        try:
+            with os.scandir(shard) as children:
+                artifacts = list(children)
+        except FileNotFoundError:
+            continue
+        if artifacts and all(
+            artifact.name.startswith(shard.name)
+            and GO_CACHE_ENTRY.fullmatch(artifact.name)
+            and artifact.is_file(follow_symlinks=False)
+            for artifact in artifacts
+        ):
+            targets.append(shard)
+    return targets
+
+
+def jetbrains_targets(base, directory):
+    products = {}
+    for path in entries(base / directory, base):
+        match = JETBRAINS_VERSION.fullmatch(path.name)
+        if not match or not real_directory(path):
+            continue
+        product, version = match.groups()
+        parts = tuple(map(int, version.split(".")))
+        products.setdefault(product, []).append((parts, path))
+
+    return sorted(path for versions in products.values() for _, path in sorted(versions)[:-1])
 
 
 def run(command):
@@ -129,6 +172,10 @@ def clean(name, dry_run):
             print(f"{name}: invalid CODEX_HOME directory", file=sys.stderr)
             return 1
         candidates = codex_targets(base, date.today())
+    elif name == "clean-go-build":
+        candidates = go_build_targets(base)
+    elif name in JETBRAINS_DIRECTORIES:
+        candidates = jetbrains_targets(base, JETBRAINS_DIRECTORIES[name])
     elif name == "clean-pnpm":
         if not shutil.which("pnpm"):
             print(f"{name}: pnpm command not found", file=sys.stderr)
