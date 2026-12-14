@@ -6,6 +6,7 @@
     "strict": true,
     "pretty": true,
     "moduleResolution": "node",
+    "types": ["phoenix"],
     "typeRoots": [
       "./node_modules/@types",
       "./typings/globals/"
