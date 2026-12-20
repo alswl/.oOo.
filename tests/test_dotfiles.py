@@ -355,6 +355,47 @@ class DotfilesTest(unittest.TestCase):
         self.assertEqual(self.command("git", "-C", worktree, "rev-parse", "HEAD").stdout.strip(), manifest["head"]["commit"])
         self.assertIn("\nlocked\n", self.command("git", "-C", archive, "worktree", "list", "--porcelain").stdout)
 
+    def test_force_archive_preserves_metadata_and_rolls_back_on_trash_failure(self):
+        checkout = self.root / "checkout"
+        self.command("git", "init", "--quiet", "-b", "main", checkout)
+        self.write(checkout / "file")
+        self.command("git", "-C", checkout, "add", "file")
+        self.command("git", "-C", checkout, "commit", "--quiet", "-m", "Local commit")
+        commit = self.command("git", "-C", checkout, "rev-parse", "HEAD").stdout.strip()
+        self.command("git", "-C", checkout, "update-ref", "refs/original/main", commit)
+        self.write(checkout / "file", "Uncommitted edit\n")
+        self.write(checkout / "untracked")
+        trash = self.root / "bin/trash"
+        self.write(trash, "#!/bin/sh\nexit 1\n")
+        trash.chmod(0o755)
+        self.env["PATH"] = f"{trash.parent}:{self.env['PATH']}"
+        archive = REPO / ".local/bin/git-repo-archive"
+
+        regular = self.command(archive, checkout, check=False)
+        self.assertIn("Git has no remote", regular.stderr)
+        missing_remote = str(self.root / "missing-remote")
+        self.command("git", "-C", checkout, "remote", "add", "origin", missing_remote)
+        failed = self.command(archive, "--force", checkout, check=False)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual((checkout / "file").read_text(), "Uncommitted edit\n")
+        self.assertTrue((checkout / "untracked").exists())
+        self.assertFalse(list(self.root.glob(".git-repo-archive.*")))
+
+        trashed = self.root / "trashed"
+        self.env["TEST_TRASH_DESTINATION"] = str(trashed)
+        self.write(trash, '#!/bin/sh\nmv "$1" "$TEST_TRASH_DESTINATION"\n')
+        self.command(archive, "--force", checkout)
+        self.assertEqual([path.name for path in checkout.iterdir()], ["archive.json"])
+        manifest = json.loads((checkout / "archive.json").read_text())
+        self.assertEqual(manifest["format"], "metadata-only")
+        self.assertEqual(manifest["head"], {"branch": "main", "commit": commit})
+        self.assertEqual(manifest["remotes"], [{"name": "origin", "fetch": missing_remote, "push": [missing_remote]}])
+        self.assertEqual(manifest["refs"]["refs/original/main"], commit)
+        self.assertEqual((trashed / "file").read_text(), "Uncommitted edit\n")
+        result = self.command(REPO / ".local/bin/git-repo-unarchive", checkout, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("contains metadata only", result.stderr)
+
     def test_restore_failure_keeps_archive_and_allows_retry(self):
         archive, manifest = self.archive_fixture()
         for failure in ("missing-commit", "worktree-conflict"):

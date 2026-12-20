@@ -1,10 +1,11 @@
 #!/bin/bash
-# Usage: git-repo-archive [--discard-ignored] [DIR]
+# Usage: git-repo-archive [--discard-ignored | --force] [DIR]
 # Replace a git repo with README.md and archive.json that record its remotes,
 # branches and worktrees. Refuses unless the repo and every linked worktree
 # in it are recoverable from the remotes and archive.json, except ignored
 # files, which are listed and need confirmation (--discard-ignored skips it).
-# Reverse: git-repo-unarchive.
+# --force skips recoverability checks and leaves only a metadata record.
+# Reverse a regular archive with git-repo-unarchive.
 
 set -e
 
@@ -13,10 +14,16 @@ git() {
 }
 
 DISCARD_IGNORED=
+FORCE=
+usage() {
+	echo "Usage: ${0##*/} [--discard-ignored | --force] [DIR]"
+}
 while [[ $1 == -* ]]; do
 	case $1 in
 		--discard-ignored) DISCARD_IGNORED=1 ;;
-		*) echo "Usage: ${0##*/} [--discard-ignored] [DIR]" >&2; exit 2 ;;
+		--force) FORCE=1 ;;
+		-h|--help) usage; exit 0 ;;
+		*) usage >&2; exit 2 ;;
 	esac
 	shift
 done
@@ -30,26 +37,86 @@ fail() {
 }
 
 [[ $(git -C "$DIR" rev-parse --show-toplevel 2>/dev/null) == "$DIR" ]] || fail "$DIR is not a git repo root"
-[[ $(git -C "$DIR" remote) ]] || fail "Git has no remote"
+if [[ $FORCE ]]; then
+	[[ -d $DIR/.git && ! -L $DIR/.git ]] || fail "--force requires a standalone Git checkout"
+fi
 
 # linked worktrees: path, commit, branch, locked, prunable ("-" when empty, a
 # tab IFS would squeeze empty fields)
 WT_RELS=()
 WT_RECORDS=()
+WORKTREES=$(git -C "$DIR" worktree list --porcelain)
 while IFS=$'\t' read -r path head branch locked prunable; do
 	[[ $prunable == - ]] || continue # directory is gone, nothing to keep
 	real=$(cd "$path" && pwd -P)
 	[[ $real == "$DIR"/* ]] || fail "worktree $path is outside $DIR, it would be left behind"
 	WT_RELS+=("${real#$DIR/}")
 	WT_RECORDS+=("${real#$DIR/}"$'\t'"$head"$'\t'"$branch"$'\t'"$locked")
-done < <(git -C "$DIR" worktree list --porcelain | awk '
+done < <(awk '
 	function flush() { if (p != "") print p "\t" (h == "" ? "-" : h) "\t" (b == "" ? "-" : b) "\t" (l == "" ? "-" : l) "\t" (r == "" ? "-" : r) }
 	/^worktree / { flush(); n++; p = substr($0, 10); h = b = l = r = ""; next }
 	/^HEAD /     { h = $2 }
 	/^branch /   { b = $2; sub("refs/heads/", "", b) }
 	/^locked/    { l = "true" }
 	/^prunable/  { r = 1 }
-	END          { flush() }' | sed 1d)
+	END          { flush() }' <<< "$WORKTREES" | sed 1d)
+
+remotes_json() {
+	local r json='[]' names fetch push
+	names=$(git -C "$DIR" remote) || return 1
+	for r in $names; do
+		fetch=$(git -C "$DIR" remote get-url "$r") || return 1
+		push=$(git -C "$DIR" remote get-url --push --all "$r") || return 1
+		json=$(jq -c --arg n "$r" --arg f "$fetch" --arg p "$push" \
+			'. + [{name: $n, fetch: $f, push: ($p | split("\n"))}]' <<< "$json") || return 1
+	done
+	echo "$json"
+}
+
+if [[ $FORCE ]]; then
+	# Use a sibling staging directory so the moves stay on the same filesystem.
+	name=$(basename "$DIR")
+	stage=$(mktemp -d "$(dirname "$DIR")/.git-repo-archive.XXXXXXXX")
+	original=$stage/checkout/$name
+	metadata=$stage/metadata
+	cleanup_force() {
+		local status=$?
+		trap - EXIT
+		if [[ -e $original ]]; then
+			if [[ ! -e $metadata && -e $DIR ]]; then mv -- "$DIR" "$metadata" || exit 1; fi
+			mv -- "$original" "$DIR" || exit 1
+		fi
+		rm -f -- "$metadata/archive.json"
+		if [[ -d $metadata ]]; then rmdir -- "$metadata"; fi
+		if [[ -d $stage/checkout ]]; then rmdir -- "$stage/checkout"; fi
+		rmdir -- "$stage"
+		exit "$status"
+	}
+	trap cleanup_force EXIT
+	trap 'exit 129' HUP
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	mkdir -- "$metadata" "$stage/checkout"
+	refs=$(git -C "$DIR" for-each-ref --format='%(refname) %(objectname)')
+	remotes=$(remotes_json)
+	jq -n --arg name "$name" --arg path "$DIR" \
+		--arg time "$(date '+%Y-%m-%dT%H:%M:%S%z')" \
+		--arg branch "$(git -C "$DIR" symbolic-ref --short -q HEAD || true)" \
+		--arg commit "$(git -C "$DIR" rev-parse --verify -q HEAD || true)" \
+		--argjson remotes "$remotes" --arg refs "$refs" \
+		'{version: 1, format: "metadata-only", name: $name, path: $path, archived_at: $time,
+		  contents_included: false,
+		  head: {branch: ($branch | select(length > 0) // null), commit: ($commit | select(length > 0) // null)},
+		  remotes: $remotes,
+		  refs: ($refs | split("\n") | map(select(length > 0) | split(" ") | {(.[0]): .[1]}) | add // {})}' \
+		> "$metadata/archive.json"
+	mv -- "$DIR" "$original"
+	mv -- "$metadata" "$DIR"
+	trash "$original"
+	exit 0
+fi
+
+[[ $(git -C "$DIR" remote) ]] || fail "Git has no remote"
 
 # Refresh each remote and verify its tags before relying on its refs.
 REMOTE_TAGS=
@@ -145,13 +212,7 @@ fi
 
 REMOTES=$(git -C "$DIR" remote -v)
 
-REMOTES_JSON='[]'
-for r in $(git -C "$DIR" remote); do
-	REMOTES_JSON=$(jq -c --arg n "$r" \
-		--arg f "$(git -C "$DIR" remote get-url "$r")" \
-		--arg p "$(git -C "$DIR" remote get-url --push --all "$r")" \
-		'. + [{name: $n, fetch: $f, push: ($p | split("\n"))}]' <<< "$REMOTES_JSON")
-done
+REMOTES_JSON=$(remotes_json)
 WORKTREES_JSON='[]'
 for record in ${WT_RECORDS[@]+"${WT_RECORDS[@]}"}; do
 	IFS=$'\t' read -r rel head branch locked <<< "$record"

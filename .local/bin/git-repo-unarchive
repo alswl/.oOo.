@@ -44,6 +44,9 @@ cleanup() {
 		esac
 	done
 )
+if jq -e '.format == "metadata-only"' "$JSON" > /dev/null; then
+	fail "This archive contains metadata only and cannot be restored by git-repo-unarchive"
+fi
 jq -e '.config | strings' "$JSON" > /dev/null || fail "$JSON has no config, archived by an older version"
 
 MAIN=$(jq -r '.remotes | map(.name) | if index("origin") then "origin" else .[0] end // empty' "$JSON")
