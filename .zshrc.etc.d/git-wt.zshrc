@@ -97,6 +97,34 @@ gwtncd_register _gwtncd_vease_browser
 alias gwcd=gwtcd
 alias gwtl=gwtls
 
+# 强制删除当前附加 worktree，成功后回到主检出目录。
+gwtfuck() {
+  local usage='Usage: gwtfuck (force-remove the current linked worktree and its local changes)'
+  local target gitdir common main
+
+  if [[ $# -eq 1 && ( "$1" == -h || "$1" == --help ) ]]; then
+    printf '%s\n' "$usage"
+    return 0
+  fi
+  if (( $# != 0 )); then
+    printf '%s\n' "$usage" >&2
+    return 2
+  fi
+
+  # Preserve trailing newlines in the path through command substitution.
+  target=$(git rev-parse --show-toplevel && printf '.') || return 1
+  target=${target%$'\n.'}
+  gitdir=$(git rev-parse --absolute-git-dir) || return 1
+  common=$(git rev-parse --path-format=absolute --git-common-dir) || return 1
+  [[ "$gitdir" != "$common" ]] || return 1
+
+  # Git lists the main worktree first, even from a linked worktree.
+  IFS= read -r -d '' main < <(git worktree list --porcelain -z) || return 1
+  main=${main#worktree }
+  git -C "$main" worktree remove --force -- "$target" || return 1
+  builtin cd -- "$main"
+}
+
 # 安全删除 worktree 及其子模块；子 shell 隔离选项和辅助函数。
 gwtrms() (
   emulate -L zsh
