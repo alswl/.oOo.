@@ -9,12 +9,17 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import unquote, urlsplit, urlunsplit
 
-DATA_FILE = Path(__file__).resolve().parents[1] / "share" / "gitbkm" / "repos.json"
+DATA_FILE = Path.home() / ".config" / "gitbkm" / "repos.toml"
+LEGACY_DATA_FILE = (
+    Path(__file__).resolve().parents[1] / "share" / "gitbkm" / "repos.json"
+)
+SNAPSHOT_FIELDS = ("last_branch", "last_commit")
 SCP_URL = re.compile(
     r"(?:(?P<user>[^/@:\s]+)@)?(?P<host>\[[^\]]+\]|[^/@:\s]+):(?P<path>.+)"
 )
@@ -183,36 +188,89 @@ def snapshot(path, clone):
 
 
 @contextmanager
-def catalog():
-    DATA_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    lock = DATA_FILE.with_name("repos.lock")
+def catalog_lock(path):
+    lock = path.with_name("repos.lock")
     with os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR, 0o600), "r+") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def validate_catalog(data):
+    if not isinstance(data, dict) or data.get("version") != 1:
+        raise CatalogError("unsupported catalog format")
+    repos = data.get("repositories")
+    if not isinstance(repos, dict):
+        raise CatalogError("invalid repository catalog")
+    paths = set()
+    for url, repo in repos.items():
+        if not isinstance(repo, dict) or not isinstance(repo.get("local_clones"), dict):
+            raise CatalogError(f"invalid repository entry for {url}")
+        for path, clone in repo["local_clones"].items():
+            if (
+                not Path(path).is_absolute()
+                or path in paths
+                or not isinstance(clone, dict)
+            ):
+                raise CatalogError(f"invalid or duplicate clone path: {path}")
+            paths.add(path)
+
+
+def read_toml(path):
+    with path.open("rb") as source:
+        data = tomllib.load(source)
+    validate_catalog(data)
+    for repo in data["repositories"].values():
+        for clone in repo["local_clones"].values():
+            # Empty snapshot values represent absent Git refs in TOML.
+            for key in SNAPSHOT_FIELDS:
+                if clone.get(key) == "":
+                    clone[key] = None
+    return data
+
+
+@contextmanager
+def catalog():
+    DATA_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with catalog_lock(DATA_FILE):
         try:
-            with DATA_FILE.open(encoding="utf-8") as source:
-                data = json.load(source)
+            data = read_toml(DATA_FILE)
         except FileNotFoundError:
             data = {"version": 1, "repositories": {}}
-        if not isinstance(data, dict) or data.get("version") != 1:
-            raise CatalogError("unsupported catalog format")
-        repos = data.get("repositories")
-        if not isinstance(repos, dict):
-            raise CatalogError("invalid repository catalog")
-        paths = set()
-        for url, repo in repos.items():
-            if not isinstance(repo, dict) or not isinstance(
-                repo.get("local_clones"), dict
-            ):
-                raise CatalogError(f"invalid repository entry for {url}")
-            for path, clone in repo["local_clones"].items():
-                if (
-                    not Path(path).is_absolute()
-                    or path in paths
-                    or not isinstance(clone, dict)
-                ):
-                    raise CatalogError(f"invalid or duplicate clone path: {path}")
-                paths.add(path)
+            if LEGACY_DATA_FILE.exists():
+                with catalog_lock(LEGACY_DATA_FILE):
+                    with LEGACY_DATA_FILE.open(encoding="utf-8") as source:
+                        data = json.load(source)
+                    validate_catalog(data)
+                    save(data)
+                    LEGACY_DATA_FILE.unlink()
         yield data
+
+
+def toml_literal(value):
+    # JSON quoting is compatible with TOML strings once DEL is escaped.
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def toml_lines(data):
+    yield f'version = {data["version"]}'
+    yield ""
+    yield "[repositories]"
+    for url, repo in sorted(data["repositories"].items()):
+        section = f"repositories.{toml_literal(url)}"
+        yield ""
+        yield f"[{section}]"
+        for key, value in sorted(repo.items()):
+            if key != "local_clones":
+                yield f"{toml_literal(key)} = {toml_literal(value)}"
+        clones = repo["local_clones"]
+        if not clones:
+            yield "local_clones = {}"
+        for path, clone in sorted(clones.items()):
+            yield f"[{section}.local_clones.{toml_literal(path)}]"
+            for key, value in sorted(clone.items()):
+                if key in SNAPSHOT_FIELDS and value is None:
+                    value = ""
+                yield f"{toml_literal(key)} = {toml_literal(value)}"
 
 
 def save(data):
@@ -224,11 +282,18 @@ def save(data):
     ) as output:
         temp = Path(output.name)
         try:
-            json.dump(data, output, ensure_ascii=True, indent=2, sort_keys=True)
-            output.write("\n")
+            for line in toml_lines(data):
+                output.write(line + "\n")
             output.flush()
             os.fsync(output.fileno())
+            if read_toml(temp) != data:
+                raise CatalogError("catalog could not be represented in TOML")
             os.replace(temp, DATA_FILE)
+            directory = os.open(DATA_FILE.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
         finally:
             temp.unlink(missing_ok=True)
 
