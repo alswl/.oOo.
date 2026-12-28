@@ -11,6 +11,7 @@ import sys
 import tempfile
 import tomllib
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import unquote, urlsplit, urlunsplit
@@ -45,6 +46,15 @@ GIT_ENV = {
 
 class CatalogError(Exception):
     pass
+
+
+def report(message):
+    print(f"gitbkm: {message}", file=sys.stderr, flush=True)
+
+
+def counted(count, singular, plural=None):
+    label = singular if count == 1 else plural or f"{singular}s"
+    return f"{count} {label}"
 
 
 def local_path(value):
@@ -340,12 +350,18 @@ def add(args, data):
         if args.url:
             raise CatalogError("--url applies only when adding a path")
         url, address = remote_address(args.target)
-        repository(repos, url, address)
-        save(data)
-        print(printable(display_url(url)))
+        label = printable(display_url(url))
+        if url in repos:
+            report(f"Already registered: {label}")
+        else:
+            repository(repos, url, address)
+            save(data)
+            report(f"Bookmarked {label}")
+        print(label)
         return
     path = local_path(args.target)
-    if is_worktree(path):
+    existing_worktree = is_worktree(path)
+    if existing_worktree:
         origin_url, address = get_origin(path)
         url = remote_address(args.url)[0] if args.url else origin_url
         if args.url and url not in repos:
@@ -355,11 +371,19 @@ def add(args, data):
         url, address = remote_address(args.url)
     else:
         raise CatalogError(
-            "expected an existing Git worktree or a missing path with --url"
+            f"{printable(str(path))}: expected a Git worktree or a missing path with --url"
         )
-    register(repos, path_index(repos), path, url, address)
+    index = path_index(repos)
+    known_path = str(path) in index
+    register(repos, index, path, url, address)
     save(data)
-    print(f"{printable(display_url(url))}\t{printable(str(path))}")
+    label = printable(str(path))
+    if existing_worktree:
+        action = "Refreshed" if known_path else "Registered"
+        report(f"{action} clone at {label}")
+    else:
+        report(f"Saved {label} as a restore path")
+    print(f"{printable(display_url(url))}\t{label}")
 
 
 def disk_state(path, address):
@@ -406,23 +430,42 @@ def worktree_status(path):
     return counts
 
 
-def list_repos(args, data):
-    rows = []
-    for url, repo in sorted(data["repositories"].items()):
-        clones = []
-        for path, clone in sorted(repo["local_clones"].items()):
+def repository_status(item, *, missing_only=False):
+    url, repo = item
+    clones = []
+    for path, clone in sorted(repo["local_clones"].items()):
+        if missing_only:
+            if os.path.lexists(path):
+                continue
+            state = "missing"
+        else:
             state = disk_state(Path(path), clone.get("clone_url", repo["clone_url"]))
-            if not args.missing or state == "missing":
-                row = {**clone, "path": path, "state": state}
-                if state == "present":
-                    row["git_status"] = worktree_status(Path(path))
-                clones.append(row)
-        if clones or not args.missing:
-            rows.append({**repo, "url": url, "local_clones": clones})
+        row = {**clone, "path": path, "state": state}
+        if state == "present":
+            row["git_status"] = worktree_status(Path(path))
+        clones.append(row)
+    return {**repo, "url": url, "local_clones": clones}
+
+
+def list_repos(args, data):
+    items = sorted(data["repositories"].items())
+    if args.missing:
+        rows = [repository_status(item, missing_only=True) for item in items]
+        rows = [row for row in rows if row["local_clones"]]
+    else:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            rows = list(pool.map(repository_status, items))
     if args.json:
         print(json.dumps(rows, ensure_ascii=True, indent=2))
         return
     print_status_table(rows, args.color)
+    if not rows:
+        report("No missing clone paths." if args.missing else "The catalog is empty.")
+        return
+    paths = sum(len(repo["local_clones"]) for repo in rows)
+    repositories = counted(len(rows), "repository", "repositories")
+    kind = "missing clone path" if args.missing else "registered clone path"
+    report(f"Listed {repositories} and {counted(paths, kind)}.")
 
 
 def print_status_table(repos, color_mode):
@@ -497,7 +540,7 @@ def browse(args, data):
                 escaped_url = printable(display_url(url))
                 paths[f"{escaped_path}\t{escaped_url}"] = (path, address)
     if not paths:
-        raise CatalogError("no registered local clones are available")
+        raise CatalogError("no available clones. Run gitbkm list to inspect registered paths")
     try:
         result = subprocess.run(
             ["fzf", "--read0", "--print0", "--no-multi"],
@@ -544,40 +587,57 @@ def worktrees(roots):
 def scan(args, data, *, discover):
     repos = data["repositories"]
     index = path_index(repos)
-    changed = False
-    had_error = False
+    roots = ", ".join(printable(str(local_path(root))) for root in args.roots)
+    dry_run = discover and args.dry_run
+    report(f"Scanning {roots}" + (" (dry run)" if dry_run else ""))
+    checked = registered = skipped = mismatched = found = 0
+    new_urls = set()
     for path in worktrees(args.roots):
+        checked += 1
         owner = index.get(str(path))
         if owner is not None and not discover:
+            registered += 1
             continue
         try:
             url, address = get_origin(path)
         except CatalogError as error:
+            skipped += 1
             if owner is None:
                 print(f"{path}\t{error}")
+            else:
+                report(f"Skipped {printable(str(path))}: {error}")
             continue
         if owner is not None:
             expected = repos[owner]["local_clones"][str(path)].get(
                 "clone_url", repos[owner]["clone_url"]
             )
             if url != remote_address(expected)[0]:
-                print(
-                    f"gitbkm: {path}: origin differs from the catalog", file=sys.stderr
-                )
-                had_error = True
+                report(f"{printable(str(path))}: origin differs from the catalog")
+                mismatched += 1
+            else:
+                registered += 1
             continue
+        found += 1
+        if url not in repos:
+            new_urls.add(url)
         status = "known repository" if url in repos else "new repository"
         status_color = "dim" if url in repos else "green"
         print(
             f"{printable(str(path))}\t{printable(display_url(url))}\t"
             f"{colorize(status, status_color, args.color)}"
         )
-        if discover and not args.dry_run:
+        if discover and not dry_run:
             register(repos, index, path, url, address)
-            changed = True
-    if changed:
+    if discover and not dry_run and found:
         save(data)
-    return int(had_error)
+    action = "Found" if not discover else "Would register" if dry_run else "Registered"
+    report(
+        f"Checked {counted(checked, 'worktree')}. "
+        f"{action} {counted(found, 'clone path')} "
+        f"({counted(len(new_urls), 'new repository URL')}). "
+        f"Already registered: {registered}, skipped: {skipped}, origin mismatches: {mismatched}."
+    )
+    return int(mismatched > 0)
 
 
 def clone_repo(args, data):
@@ -589,21 +649,25 @@ def clone_repo(args, data):
     elif repo and len(repo["local_clones"]) == 1:
         path = Path(next(iter(repo["local_clones"])))
     else:
+        known_paths = len(repo["local_clones"]) if repo else 0
         raise CatalogError(
-            "specify PATH when the repository has zero or multiple clone paths"
+            f"{counted(known_paths, 'registered clone path')}. Specify a destination PATH"
         )
     key = str(path)
+    label = printable(key)
     index = path_index(repos)
     if key in index and index[key] != url:
         raise CatalogError("path already belongs to another repository")
     if os.path.lexists(path):
-        raise CatalogError(f"target already exists: {path}")
+        raise CatalogError(f"destination already exists: {label}")
 
     if repo:
         address = repo["local_clones"].get(key, {}).get("clone_url", repo["clone_url"])
     remote_address(address)
     register(repos, index, path, url, address)
     save(data)
+    branch = f" (branch {printable(args.branch)})" if args.branch else ""
+    report(f"Cloning {printable(display_url(url))}{branch} into {label}")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.mkdir(exist_ok=False)
     options = [f"--branch={args.branch}"] if args.branch else []
@@ -631,9 +695,11 @@ def clone_repo(args, data):
             path.rmdir()
         except OSError:
             pass
+        report(f"The restore path remains registered at {label}.")
         raise CatalogError(result.stderr.strip() or "git clone failed")
     snapshot(path, repos[url]["local_clones"][key])
     save(data)
+    report(f"Clone ready at {label}")
     print(path)
 
 
@@ -641,11 +707,9 @@ def check_drop(path):
     if not (path / ".git").is_dir() or (path / ".git").is_symlink():
         raise CatalogError("drop requires a standalone worktree")
     worktree_list = git_value(path, "worktree", "list", "--porcelain", "-z")
-    if (
-        worktree_list is None
-        or sum(field.startswith("worktree ") for field in worktree_list.split("\0"))
-        != 1
-    ):
+    if worktree_list is None:
+        raise CatalogError("Git could not list worktrees")
+    if sum(field.startswith("worktree ") for field in worktree_list.split("\0")) != 1:
         raise CatalogError("cannot drop a repository with linked worktrees")
     status = git_value(
         path,
@@ -655,12 +719,23 @@ def check_drop(path):
         "--ignored=matching",
         "--ignore-submodules=none",
     )
-    if status != "":
+    if status is None:
+        raise CatalogError("Git could not verify the worktree status")
+    if status:
+        entries = status.splitlines()
+        untracked = sum(entry.startswith("?? ") for entry in entries)
+        ignored = sum(entry.startswith("!! ") for entry in entries)
+        changed = len(entries) - untracked - ignored
         raise CatalogError(
-            "worktree has local files or changes, or Git could not verify it"
+            f"worktree has {counted(changed, 'tracked change')}, "
+            f"{counted(untracked, 'untracked entry', 'untracked entries')}, and "
+            f"{counted(ignored, 'ignored entry', 'ignored entries')}"
         )
-    if git(path, "show-ref", "--verify", "--quiet", "refs/stash").returncode != 1:
-        raise CatalogError("worktree has a stash, or Git could not verify it")
+    stash_status = git(path, "show-ref", "--verify", "--quiet", "refs/stash").returncode
+    if stash_status == 0:
+        raise CatalogError("worktree has a stash")
+    if stash_status != 1:
+        raise CatalogError("Git could not check for a stash")
     tracked = git_value(path, "ls-files", "--stage", "-z")
     if tracked is None:
         raise CatalogError("Git could not verify the index")
@@ -676,13 +751,15 @@ def check_drop(path):
         "--not",
         "--remotes=origin",
     )
-    if unpublished != "":
-        raise CatalogError("local commits are not covered by known origin branches")
+    if unpublished is None:
+        raise CatalogError("Git could not compare local commits with origin branches")
+    if unpublished:
+        raise CatalogError(
+            f"local commit {unpublished[:12]} is not covered by known origin branches"
+        )
 
 
 def trash(path):
-    if sys.platform != "darwin":
-        raise CatalogError("drop requires the macOS Trash")
     script = """
 ObjC.import('Foundation');
 function run(argv) {
@@ -704,18 +781,34 @@ function run(argv) {
 
 def drop(args, data):
     path = local_path(args.path)
+    label = printable(str(path))
     repos = data["repositories"]
     owner = path_index(repos).get(str(path))
     if owner is None:
-        raise CatalogError("path is not registered")
+        raise CatalogError(f"{label}: path is not registered")
     repo = repos[owner]
     entry = repo["local_clones"][str(path)]
-    if disk_state(path, entry.get("clone_url", repo["clone_url"])) != "present":
-        raise CatalogError("path does not contain the registered clone")
-    check_drop(path)
+    state = disk_state(path, entry.get("clone_url", repo["clone_url"]))
+    if state != "present":
+        reason = {
+            "missing": "registered path is missing",
+            "occupied": "registered path is occupied by something other than a Git worktree",
+            "mismatch": "worktree origin could not be matched to the catalog",
+        }[state]
+        raise CatalogError(f"{label}: {reason}")
+    try:
+        check_drop(path)
+    except CatalogError as error:
+        raise CatalogError(f"{label}: {error}") from error
+    if sys.platform != "darwin":
+        raise CatalogError("drop requires the macOS Trash")
+    if args.dry_run:
+        report(f"Dry run: {label} passed the checks for moving to Trash.")
+        return
     snapshot(path, entry)
     save(data)
     trash(path)
+    report(f"Moved {label} to Trash. The clone path remains registered for restore.")
     print(path)
 
 
@@ -726,17 +819,21 @@ def forget(args, data):
         if url not in repos:
             raise CatalogError("repository is not registered")
         if repos[url]["local_clones"]:
+            paths = len(repos[url]["local_clones"])
             raise CatalogError(
-                "forget each registered path before forgetting its repository"
+                f"Registered paths remaining: {paths}. Forget each path first."
             )
         del repos[url]
+        message = f"Removed the bookmark for {printable(display_url(url))}"
     else:
         path = str(local_path(args.target))
         owner = path_index(repos).get(path)
         if owner is None:
             raise CatalogError("path is not registered")
         del repos[owner]["local_clones"][path]
+        message = f"Removed {printable(path)} from the catalog. Local files are untouched."
     save(data)
+    report(message)
 
 
 def parser():
@@ -769,7 +866,9 @@ def parser():
         "discover", help="register clones under the given roots"
     )
     command.add_argument("roots", metavar="ROOT", nargs="+")
-    command.add_argument("--dry-run", action="store_true")
+    command.add_argument(
+        "--dry-run", action="store_true", help="show what would be registered"
+    )
     command.set_defaults(run=lambda args, data: scan(args, data, discover=True))
     command = commands.add_parser(
         "orphan", help="find Git worktrees with unregistered paths"
@@ -787,6 +886,9 @@ def parser():
         "drop", help="move a registered local clone to macOS Trash"
     )
     command.add_argument("path", metavar="PATH")
+    command.add_argument(
+        "--dry-run", action="store_true", help="check whether the clone can be moved to Trash"
+    )
     command.set_defaults(run=drop)
     command = commands.add_parser(
         "forget", help="remove a path or URL from the catalog"
@@ -804,7 +906,7 @@ def main():
                 return args.run(args, data) or 0
         return browse(args, data) or 0
     except (CatalogError, OSError, ValueError) as error:
-        print(f"gitbkm: {error}", file=sys.stderr)
+        report(str(error))
         return 1
     except KeyboardInterrupt:
         return 130
