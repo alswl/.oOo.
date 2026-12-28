@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import unquote, urlsplit, urlunsplit
@@ -18,6 +19,7 @@ SCP_URL = re.compile(
     r"(?:(?P<user>[^/@:\s]+)@)?(?P<host>\[[^\]]+\]|[^/@:\s]+):(?P<path>.+)"
 )
 PUBLIC_FORGES = {"github.com", "gitlab.com", "bitbucket.org"}
+COLORS = {"bold": "1", "dim": "2", "red": "31", "green": "32", "yellow": "33"}
 GIT_ENV = {
     key: value
     for key, value in os.environ.items()
@@ -49,6 +51,39 @@ def is_url(value):
         not value.startswith(("/", "./", "../", "~"))
         and SCP_URL.fullmatch(value) is not None
     )
+
+
+def display_url(url):
+    if not url.startswith("ssh://"):
+        return url
+    parts = urlsplit(url)
+    if parts.port is None and parts.hostname in PUBLIC_FORGES:
+        return f"{parts.netloc}:{parts.path.removeprefix('/')}"
+    return url.removeprefix("ssh://")
+
+
+def printable(value):
+    return "".join(
+        char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
+        for char in value
+    )
+
+
+def display_width(value):
+    return sum(
+        2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1
+        for char in value
+        if not unicodedata.combining(char)
+    )
+
+
+def colorize(value, color, mode):
+    if color and (
+        mode == "always"
+        or (mode == "auto" and sys.stdout.isatty() and not os.environ.get("NO_COLOR"))
+    ):
+        return f"\033[{COLORS[color]}m{value}\033[0m"
+    return value
 
 
 def remote_address(value, base=None):
@@ -242,7 +277,7 @@ def add(args, data):
         url, address = remote_address(args.target)
         repository(repos, url, address)
         save(data)
-        print(url)
+        print(printable(display_url(url)))
         return
     path = local_path(args.target)
     if is_worktree(path):
@@ -259,7 +294,7 @@ def add(args, data):
         )
     register(repos, path_index(repos), path, url, address)
     save(data)
-    print(f"{url}\t{path}")
+    print(f"{printable(display_url(url))}\t{printable(str(path))}")
 
 
 def disk_state(path, address):
@@ -322,20 +357,69 @@ def list_repos(args, data):
     if args.json:
         print(json.dumps(rows, ensure_ascii=True, indent=2))
         return
-    for repo in rows:
-        print(repo["url"])
-        for clone in repo["local_clones"]:
-            suffix = ""
-            if "git_status" in clone:
-                counts = clone["git_status"]
+    print_status_table(rows, args.color)
+
+
+def print_status_table(repos, color_mode):
+    headings = (
+        "REPOSITORY",
+        "STATE",
+        "STAGING",
+        "WORKTREE",
+        "UNTRACKED",
+        "CONFLICTS",
+        "PATH",
+    )
+    state_colors = {
+        "clean": "green",
+        "dirty": "yellow",
+        "conflict": "red",
+        "occupied": "red",
+        "mismatch": "red",
+        "unknown": "yellow",
+        "missing": "dim",
+        "bookmarked": "dim",
+    }
+    count_keys = ("staging", "worktree", "untracked", "conflicts")
+    rows = [(headings, ("bold",) * len(headings))]
+    for repo in repos:
+        url = printable(display_url(repo["url"]))
+        for clone in repo["local_clones"] or [{"state": "bookmarked", "path": "—"}]:
+            state = clone["state"]
+            counts = clone.get("git_status")
+            if state == "present":
                 if counts is None:
-                    suffix = "  [git status unavailable]"
-                elif any(counts.values()):
-                    details = ", ".join(
-                        f"{name} {count}" for name, count in counts.items() if count
+                    state = "unknown"
+                elif counts["conflicts"]:
+                    state = "conflict"
+                else:
+                    state = (
+                        "dirty" if counts["staging"] or counts["worktree"] else "clean"
                     )
-                    suffix = f"  [dirty: {details}]"
-            print(f"  {clone['state']:<8} {clone['path']}{suffix}")
+            values = tuple(
+                str(counts[key]) if counts is not None else "—" for key in count_keys
+            )
+            inks = tuple(
+                "yellow" if counts and counts[key] else None for key in count_keys
+            )
+            rows.append(
+                (
+                    (url, state, *values, printable(clone["path"])),
+                    (None, state_colors[state], *inks, None),
+                )
+            )
+    widths = [
+        max(display_width(values[index]) for values, _ in rows)
+        for index in range(len(headings) - 1)
+    ]
+    for values, inks in rows:
+        cells = []
+        for index, (value, ink) in enumerate(zip(values, inks)):
+            cell = colorize(value, ink, color_mode)
+            if index < len(widths):
+                cell += " " * (widths[index] - display_width(value))
+            cells.append(cell)
+        print("  ".join(cells))
 
 
 def browse(args, data):
@@ -345,7 +429,7 @@ def browse(args, data):
             address = clone.get("clone_url", repo["clone_url"])
             if disk_state(Path(path), address) == "present":
                 escaped_path = json.dumps(path, ensure_ascii=False)[1:-1]
-                escaped_url = json.dumps(url, ensure_ascii=False)[1:-1]
+                escaped_url = printable(display_url(url))
                 paths[f"{escaped_path}\t{escaped_url}"] = (path, address)
     if not paths:
         raise CatalogError("no registered local clones are available")
@@ -418,7 +502,11 @@ def scan(args, data, *, discover):
                 had_error = True
             continue
         status = "known repository" if url in repos else "new repository"
-        print(f"{path}\t{url}\t{status}")
+        status_color = "dim" if url in repos else "green"
+        print(
+            f"{printable(str(path))}\t{printable(display_url(url))}\t"
+            f"{colorize(status, status_color, args.color)}"
+        )
         if discover and not args.dry_run:
             register(repos, index, path, url, address)
             changed = True
@@ -588,6 +676,7 @@ def forget(args, data):
 
 def parser():
     root = argparse.ArgumentParser(prog="gitbkm", description=__doc__)
+    root.add_argument("--color", choices=("auto", "always", "never"), default="auto")
     commands = root.add_subparsers(dest="command", required=True)
     command = commands.add_parser("add", help="register a clone path or bookmark a URL")
     command.add_argument("target", metavar="PATH|URL")
@@ -598,6 +687,9 @@ def parser():
     )
     command.add_argument("--missing", action="store_true")
     command.add_argument("--json", action="store_true")
+    command.add_argument(
+        "--color", choices=("auto", "always", "never"), default=argparse.SUPPRESS
+    )
     command.set_defaults(run=list_repos)
     command = commands.add_parser(
         "browse",
