@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,7 +26,7 @@ SCP_URL = re.compile(
     r"(?:(?P<user>[^/@:\s]+)@)?(?P<host>\[[^\]]+\]|[^/@:\s]+):(?P<path>.+)"
 )
 PUBLIC_FORGES = {"github.com", "gitlab.com", "bitbucket.org"}
-COLORS = {"bold": "1", "dim": "2", "red": "31", "green": "32", "yellow": "33"}
+COLORS = {"bold": "1", "cyan": "36", "dim": "2", "red": "31", "green": "32", "yellow": "33"}
 GIT_ENV = {
     key: value
     for key, value in os.environ.items()
@@ -48,8 +49,20 @@ class CatalogError(Exception):
     pass
 
 
-def report(message):
-    print(f"gitbkm: {message}", file=sys.stderr, flush=True)
+def report(args, label, message, color="cyan"):
+    prefix = colorize(label.ljust(10), color, args.color, stream=sys.stderr)
+    print(f"{prefix}  {message}", file=sys.stderr, flush=True)
+
+
+def interactive():
+    return sys.stdout.isatty() and sys.stderr.isatty()
+
+
+def short_path(path):
+    path = Path(path)
+    if path.is_relative_to(Path.home()):
+        path = Path("~") / path.relative_to(Path.home())
+    return printable(str(path))
 
 
 def counted(count, singular, plural=None):
@@ -92,10 +105,15 @@ def display_width(value):
     )
 
 
-def colorize(value, color, mode):
+def colorize(value, color, mode, *, stream=sys.stdout):
     if color and (
         mode == "always"
-        or (mode == "auto" and sys.stdout.isatty() and not os.environ.get("NO_COLOR"))
+        or (
+            mode == "auto"
+            and stream.isatty()
+            and os.environ.get("TERM") != "dumb"
+            and not os.environ.get("NO_COLOR")
+        )
     ):
         return f"\033[{COLORS[color]}m{value}\033[0m"
     return value
@@ -352,12 +370,13 @@ def add(args, data):
         url, address = remote_address(args.target)
         label = printable(display_url(url))
         if url in repos:
-            report(f"Already registered: {label}")
+            report(args, "Known", label, "dim")
         else:
             repository(repos, url, address)
             save(data)
-            report(f"Bookmarked {label}")
-        print(label)
+            report(args, "Bookmarked", label, "green")
+        if not interactive():
+            print(label)
         return
     path = local_path(args.target)
     existing_worktree = is_worktree(path)
@@ -380,10 +399,13 @@ def add(args, data):
     label = printable(str(path))
     if existing_worktree:
         action = "Refreshed" if known_path else "Registered"
-        report(f"{action} clone at {label}")
+        report(args, action, short_path(path), "green")
     else:
-        report(f"Saved {label} as a restore path")
-    print(f"{printable(display_url(url))}\t{label}")
+        report(args, "Saved", f"{short_path(path)}  ·  restore path", "green")
+    if interactive():
+        report(args, "Remote", printable(display_url(url)), "dim")
+    else:
+        print(f"{printable(display_url(url))}\t{label}")
 
 
 def disk_state(path, address):
@@ -458,14 +480,16 @@ def list_repos(args, data):
     if args.json:
         print(json.dumps(rows, ensure_ascii=True, indent=2))
         return
-    print_status_table(rows, args.color)
+    if rows or not interactive():
+        print_status_table(rows, args.color)
     if not rows:
-        report("No missing clone paths." if args.missing else "The catalog is empty.")
+        report(args, "List", "No missing clone paths." if args.missing else "Empty catalog.")
         return
     paths = sum(len(repo["local_clones"]) for repo in rows)
     repositories = counted(len(rows), "repository", "repositories")
     kind = "missing clone path" if args.missing else "registered clone path"
-    report(f"Listed {repositories} and {counted(paths, kind)}.")
+    sys.stdout.flush()
+    report(args, "Total", f"{repositories}  ·  {counted(paths, kind)}", "bold")
 
 
 def print_status_table(repos, color_mode):
@@ -485,10 +509,13 @@ def print_status_table(repos, color_mode):
         "occupied": "red",
         "mismatch": "red",
         "unknown": "yellow",
-        "missing": "dim",
+        "missing": "yellow",
         "bookmarked": "dim",
     }
     count_keys = ("staging", "worktree", "untracked", "conflicts")
+    terminal = sys.stdout.isatty()
+    if terminal:
+        headings = ("STATE", "REPOSITORY", "DETAILS")
     rows = [(headings, ("bold",) * len(headings))]
     for repo in repos:
         url = printable(display_url(repo["url"]))
@@ -504,6 +531,16 @@ def print_status_table(repos, color_mode):
                     state = (
                         "dirty" if counts["staging"] or counts["worktree"] else "clean"
                     )
+            if terminal:
+                details = []
+                if counts:
+                    details.extend(f"{n} {key}" for key, n in counts.items() if n)
+                if clone["path"] != "—":
+                    details.append(short_path(clone["path"]))
+                rows.append(
+                    ((state, url, "  ·  ".join(details)), (state_colors[state], None, "dim"))
+                )
+                continue
             values = tuple(
                 str(counts[key]) if counts is not None else "—" for key in count_keys
             )
@@ -520,14 +557,25 @@ def print_status_table(repos, color_mode):
         max(display_width(values[index]) for values, _ in rows)
         for index in range(len(headings) - 1)
     ]
+    stacked = terminal and (
+        sum(widths) + 4 + max(display_width(values[-1]) for values, _ in rows)
+        > shutil.get_terminal_size().columns
+    )
     for values, inks in rows:
+        if stacked:
+            state, url, details = values
+            prefix = colorize(state.ljust(widths[0]), inks[0], color_mode)
+            print(prefix, colorize(url, inks[1], color_mode), sep="  ")
+            if details and values != headings:
+                print(" " * (widths[0] + 2) + colorize(details, inks[-1], color_mode))
+            continue
         cells = []
         for index, (value, ink) in enumerate(zip(values, inks)):
             cell = colorize(value, ink, color_mode)
             if index < len(widths):
                 cell += " " * (widths[index] - display_width(value))
             cells.append(cell)
-        print("  ".join(cells))
+        print("  ".join(cells).rstrip())
 
 
 def browse(args, data):
@@ -587,9 +635,9 @@ def worktrees(roots):
 def scan(args, data, *, discover):
     repos = data["repositories"]
     index = path_index(repos)
-    roots = ", ".join(printable(str(local_path(root))) for root in args.roots)
+    roots = ", ".join(short_path(local_path(root)) for root in args.roots)
     dry_run = discover and args.dry_run
-    report(f"Scanning {roots}" + (" (dry run)" if dry_run else ""))
+    report(args, "Preview" if dry_run else "Scanning", roots)
     checked = registered = skipped = mismatched = found = 0
     new_urls = set()
     for path in worktrees(args.roots):
@@ -602,17 +650,17 @@ def scan(args, data, *, discover):
             url, address = get_origin(path)
         except CatalogError as error:
             skipped += 1
-            if owner is None:
+            if owner is None and not interactive():
                 print(f"{path}\t{error}")
             else:
-                report(f"Skipped {printable(str(path))}: {error}")
+                report(args, "Skipped", f"{short_path(path)}  ·  {error}", "yellow")
             continue
         if owner is not None:
             expected = repos[owner]["local_clones"][str(path)].get(
                 "clone_url", repos[owner]["clone_url"]
             )
             if url != remote_address(expected)[0]:
-                report(f"{printable(str(path))}: origin differs from the catalog")
+                report(args, "Mismatch", f"{short_path(path)}  ·  origin differs", "red")
                 mismatched += 1
             else:
                 registered += 1
@@ -620,22 +668,27 @@ def scan(args, data, *, discover):
         found += 1
         if url not in repos:
             new_urls.add(url)
-        status = "known repository" if url in repos else "new repository"
-        status_color = "dim" if url in repos else "green"
-        print(
-            f"{printable(str(path))}\t{printable(display_url(url))}\t"
-            f"{colorize(status, status_color, args.color)}"
-        )
+        known = url in repos
+        remote = printable(display_url(url))
+        if interactive():
+            label = "New path" if known else "New repo"
+            report(args, label, f"{short_path(path)}  ·  {remote}", "green")
+        else:
+            status = "known repository" if known else "new repository"
+            ink = "dim" if known else "green"
+            print(f"{printable(str(path))}\t{remote}\t{colorize(status, ink, args.color)}")
         if discover and not dry_run:
             register(repos, index, path, url, address)
     if discover and not dry_run and found:
         save(data)
-    action = "Found" if not discover else "Would register" if dry_run else "Registered"
+    action = "Found" if not discover else "Preview" if dry_run else "Registered"
+    paths = counted(found, "path")
+    urls = counted(len(new_urls), "new URL")
+    report(args, action, f"{paths}  ·  {urls}", "bold")
     report(
-        f"Checked {counted(checked, 'worktree')}. "
-        f"{action} {counted(found, 'clone path')} "
-        f"({counted(len(new_urls), 'new repository URL')}). "
-        f"Already registered: {registered}, skipped: {skipped}, origin mismatches: {mismatched}."
+        args, "Checked",
+        f"{counted(checked, 'worktree')}  ·  {registered} known  ·  {skipped} skipped  ·  "
+        f"{mismatched} mismatched",
     )
     return int(mismatched > 0)
 
@@ -667,7 +720,7 @@ def clone_repo(args, data):
     register(repos, index, path, url, address)
     save(data)
     branch = f" (branch {printable(args.branch)})" if args.branch else ""
-    report(f"Cloning {printable(display_url(url))}{branch} into {label}")
+    report(args, "Cloning", f"{printable(display_url(url))}{branch}")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.mkdir(exist_ok=False)
     options = [f"--branch={args.branch}"] if args.branch else []
@@ -695,22 +748,33 @@ def clone_repo(args, data):
             path.rmdir()
         except OSError:
             pass
-        report(f"The restore path remains registered at {label}.")
+        report(args, "Saved", f"Restore path retained at {label}", "yellow")
         raise CatalogError(result.stderr.strip() or "git clone failed")
     snapshot(path, repos[url]["local_clones"][key])
     save(data)
-    report(f"Clone ready at {label}")
-    print(path)
+    report(args, "Cloned", short_path(path), "green")
+    if not interactive():
+        print(path)
 
 
-def check_drop(path):
+def check_drop(path, *, force=False):
     if not (path / ".git").is_dir() or (path / ".git").is_symlink():
-        raise CatalogError("drop requires a standalone worktree")
+        raise CatalogError("drop requires the main worktree")
     worktree_list = git_value(path, "worktree", "list", "--porcelain", "-z")
     if worktree_list is None:
         raise CatalogError("Git could not list worktrees")
-    if sum(field.startswith("worktree ") for field in worktree_list.split("\0")) != 1:
+    worktree_paths = [
+        Path(field.removeprefix("worktree "))
+        for field in worktree_list.split("\0")
+        if field.startswith("worktree ")
+    ]
+    if not worktree_paths or worktree_paths[0].resolve() != path:
+        raise CatalogError("drop requires the main worktree")
+    linked_worktrees = worktree_paths[1:]
+    if linked_worktrees and not force:
         raise CatalogError("cannot drop a repository with linked worktrees")
+    if force:
+        return linked_worktrees
     status = git_value(
         path,
         "status",
@@ -757,6 +821,7 @@ def check_drop(path):
         raise CatalogError(
             f"local commit {unpublished[:12]} is not covered by known origin branches"
         )
+    return []
 
 
 def trash(path):
@@ -781,7 +846,7 @@ function run(argv) {
 
 def drop(args, data):
     path = local_path(args.path)
-    label = printable(str(path))
+    label = short_path(path)
     repos = data["repositories"]
     owner = path_index(repos).get(str(path))
     if owner is None:
@@ -797,19 +862,28 @@ def drop(args, data):
         }[state]
         raise CatalogError(f"{label}: {reason}")
     try:
-        check_drop(path)
+        linked_worktrees = check_drop(path, force=args.force)
     except CatalogError as error:
         raise CatalogError(f"{label}: {error}") from error
     if sys.platform != "darwin":
         raise CatalogError("drop requires the macOS Trash")
+    if args.force:
+        report(args, "Force", "Skipping local changes, stash, submodule and commit checks.", "yellow")
+        for worktree in linked_worktrees:
+            if worktree.resolve().is_relative_to(path):
+                impact = "moves to Trash with the main worktree"
+            else:
+                impact = "files stay in place. Restore the main worktree to use Git here again."
+            report(args, "Worktree", f"{short_path(worktree)}  ·  {impact}", "yellow")
     if args.dry_run:
-        report(f"Dry run: {label} passed the checks for moving to Trash.")
+        report(args, "Ready", f"{short_path(path)}  ·  drop preview", "green")
         return
     snapshot(path, entry)
     save(data)
     trash(path)
-    report(f"Moved {label} to Trash. The clone path remains registered for restore.")
-    print(path)
+    report(args, "Trashed", f"{short_path(path)}  ·  restore path retained", "green")
+    if not interactive():
+        print(path)
 
 
 def forget(args, data):
@@ -824,16 +898,16 @@ def forget(args, data):
                 f"Registered paths remaining: {paths}. Forget each path first."
             )
         del repos[url]
-        message = f"Removed the bookmark for {printable(display_url(url))}"
+        message = printable(display_url(url))
     else:
         path = str(local_path(args.target))
         owner = path_index(repos).get(path)
         if owner is None:
             raise CatalogError("path is not registered")
         del repos[owner]["local_clones"][path]
-        message = f"Removed {printable(path)} from the catalog. Local files are untouched."
+        message = f"{short_path(path)}  ·  local files retained"
     save(data)
-    report(message)
+    report(args, "Removed", message, "green")
 
 
 def parser():
@@ -849,9 +923,6 @@ def parser():
     )
     command.add_argument("--missing", action="store_true")
     command.add_argument("--json", action="store_true")
-    command.add_argument(
-        "--color", choices=("auto", "always", "never"), default=argparse.SUPPRESS
-    )
     command.set_defaults(run=list_repos)
     command = commands.add_parser(
         "browse",
@@ -887,6 +958,11 @@ def parser():
     )
     command.add_argument("path", metavar="PATH")
     command.add_argument(
+        "-f", "--force", action="store_true",
+        help="allow linked worktrees, local changes, untracked or ignored files, stashes, "
+        "submodules and unpublished commits when dropping a registered main worktree",
+    )
+    command.add_argument(
         "--dry-run", action="store_true", help="check whether the clone can be moved to Trash"
     )
     command.set_defaults(run=drop)
@@ -895,6 +971,10 @@ def parser():
     )
     command.add_argument("target", metavar="PATH|URL")
     command.set_defaults(run=forget)
+    for subcommand in set(commands.choices.values()):
+        subcommand.add_argument(
+            "--color", choices=("auto", "always", "never"), default=argparse.SUPPRESS
+        )
     return root
 
 
@@ -906,7 +986,7 @@ def main():
                 return args.run(args, data) or 0
         return browse(args, data) or 0
     except (CatalogError, OSError, ValueError) as error:
-        report(str(error))
+        report(args, "Error", str(error), "red")
         return 1
     except KeyboardInterrupt:
         return 130
