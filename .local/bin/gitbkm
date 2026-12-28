@@ -1,0 +1,657 @@
+#!/usr/bin/env python3
+"""Keep a local catalog of Git repositories and their clone paths."""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.parse import unquote, urlsplit, urlunsplit
+
+DATA_FILE = Path(__file__).resolve().parents[1] / "share" / "gitbkm" / "repos.json"
+SCP_URL = re.compile(
+    r"(?:(?P<user>[^/@:\s]+)@)?(?P<host>\[[^\]]+\]|[^/@:\s]+):(?P<path>.+)"
+)
+PUBLIC_FORGES = {"github.com", "gitlab.com", "bitbucket.org"}
+GIT_ENV = {
+    key: value
+    for key, value in os.environ.items()
+    if key
+    not in {
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_QUARANTINE_PATH",
+        "GIT_PREFIX",
+    }
+}
+
+
+class CatalogError(Exception):
+    pass
+
+
+def local_path(value):
+    return Path(value).expanduser().resolve()
+
+
+def is_url(value):
+    return "://" in value or (
+        not value.startswith(("/", "./", "../", "~"))
+        and SCP_URL.fullmatch(value) is not None
+    )
+
+
+def remote_address(value, base=None):
+    """Return the repository identity and the address to pass to Git."""
+    if not value or any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise CatalogError("invalid Git URL")
+    if "://" not in value:
+        scp = SCP_URL.fullmatch(value) if is_url(value) else None
+        if scp:
+            user, host, path = scp.group("user", "host", "path")
+            if path.startswith(":") or not re.fullmatch(
+                r"\[[0-9a-fA-F:.%]+\]|[\w.-]+", host
+            ):
+                raise CatalogError("invalid SSH Git URL")
+            host = host.lower()
+            authority = f"{user}@{host}" if user else host
+            if host in PUBLIC_FORGES and not path.startswith(("/", "~")):
+                return f"ssh://{authority}/{path}", value
+            return f"{authority}:{path}", value
+        if base is None:
+            raise CatalogError("expected a Git URL (HTTPS, SSH, or file://)")
+        address = (base / Path(value).expanduser()).resolve().as_uri()
+        return address, address
+
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError as error:
+        raise CatalogError("invalid Git URL") from error
+    if parsed.query or parsed.fragment or "?" in value or "#" in value:
+        raise CatalogError("Git URLs cannot contain queries or fragments")
+    if parsed.scheme == "file":
+        if parsed.netloc.lower() not in {"", "localhost"} or not parsed.path.startswith(
+            "/"
+        ):
+            raise CatalogError("file:// URLs must point to an absolute local path")
+        file_path = unquote(parsed.path)
+        if any(ord(char) < 32 or ord(char) == 127 for char in file_path):
+            raise CatalogError("invalid file:// path")
+        address = Path(file_path).resolve().as_uri()
+        return address, address
+    if (
+        parsed.scheme not in {"https", "ssh"}
+        or not parsed.hostname
+        or not parsed.path.strip("/")
+    ):
+        raise CatalogError("expected an HTTPS, SSH, or file:// Git URL")
+    if parsed.password is not None or (
+        parsed.scheme == "https" and parsed.username is not None
+    ):
+        raise CatalogError("embedded Git URL credentials are not allowed")
+    host = parsed.hostname.lower()
+    authority = f"[{host}]" if ":" in host else host
+    if port is not None and port != {"ssh": 22, "https": 443}[parsed.scheme]:
+        authority += f":{port}"
+    if parsed.username is not None:
+        authority = f"{parsed.username}@{authority}"
+    identity = urlunsplit((parsed.scheme, authority, parsed.path, "", ""))
+    return identity, value
+
+
+def git(path, *args):
+    return subprocess.run(
+        ["git", "-c", "core.fsmonitor=false", "-C", str(path), *args],
+        env=GIT_ENV,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        check=False,
+    )
+
+
+def git_value(path, *args):
+    result = git(path, *args)
+    return result.stdout.removesuffix("\n") if result.returncode == 0 else None
+
+
+def is_worktree(path):
+    if not (path / ".git").exists():
+        return False
+    return git_value(path, "rev-parse", "--is-inside-work-tree") == "true"
+
+
+def get_origin(path):
+    values = git_value(
+        path, "config", "--local", "--null", "--get-all", "remote.origin.url"
+    )
+    if not values:
+        raise CatalogError("no origin remote")
+    origin = values.split("\0", 1)[0]
+    return remote_address(origin, path)
+
+
+def snapshot(path, clone):
+    clone["last_branch"] = git_value(path, "symbolic-ref", "--quiet", "--short", "HEAD")
+    clone["last_commit"] = git_value(path, "rev-parse", "--verify", "HEAD")
+
+
+@contextmanager
+def catalog():
+    DATA_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = DATA_FILE.with_name("repos.lock")
+    with os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR, 0o600), "r+") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            with DATA_FILE.open(encoding="utf-8") as source:
+                data = json.load(source)
+        except FileNotFoundError:
+            data = {"version": 1, "repositories": {}}
+        if not isinstance(data, dict) or data.get("version") != 1:
+            raise CatalogError("unsupported catalog format")
+        repos = data.get("repositories")
+        if not isinstance(repos, dict):
+            raise CatalogError("invalid repository catalog")
+        paths = set()
+        for url, repo in repos.items():
+            if not isinstance(repo, dict) or not isinstance(
+                repo.get("local_clones"), dict
+            ):
+                raise CatalogError(f"invalid repository entry for {url}")
+            for path, clone in repo["local_clones"].items():
+                if (
+                    not Path(path).is_absolute()
+                    or path in paths
+                    or not isinstance(clone, dict)
+                ):
+                    raise CatalogError(f"invalid or duplicate clone path: {path}")
+                paths.add(path)
+        yield data
+
+
+def save(data):
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=DATA_FILE.parent,
+        delete=False,
+    ) as output:
+        temp = Path(output.name)
+        try:
+            json.dump(data, output, ensure_ascii=True, indent=2, sort_keys=True)
+            output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+            os.replace(temp, DATA_FILE)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def repository(repos, url, address):
+    return repos.setdefault(
+        url,
+        {
+            "clone_url": address,
+            "name": url.rstrip("/")
+            .rsplit("/", 1)[-1]
+            .rsplit(":", 1)[-1]
+            .removesuffix(".git"),
+            "tags": [],
+            "notes": "",
+            "local_clones": {},
+        },
+    )
+
+
+def path_index(repos):
+    return {path: url for url, repo in repos.items() for path in repo["local_clones"]}
+
+
+def register(repos, index, path, url, address):
+    key = str(path)
+    owner = index.get(key)
+    if owner is not None and owner != url:
+        raise CatalogError("path already belongs to another repository")
+    repo = repository(repos, url, address)
+    clone = repo["local_clones"].setdefault(key, {})
+    if address != repo["clone_url"]:
+        clone["clone_url"] = address
+    else:
+        clone.pop("clone_url", None)
+    if is_worktree(path):
+        snapshot(path, clone)
+    index[key] = url
+
+
+def add(args, data):
+    repos = data["repositories"]
+    if is_url(args.target):
+        if args.url:
+            raise CatalogError("--url applies only when adding a path")
+        url, address = remote_address(args.target)
+        repository(repos, url, address)
+        save(data)
+        print(url)
+        return
+    path = local_path(args.target)
+    if is_worktree(path):
+        origin_url, address = get_origin(path)
+        url = remote_address(args.url)[0] if args.url else origin_url
+        if args.url and url not in repos:
+            _, default_address = remote_address(args.url)
+            repository(repos, url, default_address)
+    elif args.url and not os.path.lexists(path):
+        url, address = remote_address(args.url)
+    else:
+        raise CatalogError(
+            "expected an existing Git worktree or a missing path with --url"
+        )
+    register(repos, path_index(repos), path, url, address)
+    save(data)
+    print(f"{url}\t{path}")
+
+
+def disk_state(path, address):
+    if not os.path.lexists(path):
+        return "missing"
+    if not is_worktree(path):
+        return "occupied"
+    try:
+        current_url, _ = get_origin(path)
+        expected_url, _ = remote_address(address)
+    except CatalogError:
+        return "mismatch"
+    return "present" if current_url == expected_url else "mismatch"
+
+
+def worktree_status(path):
+    output = git_value(
+        path,
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+    )
+    if output is None:
+        return None
+    counts = {"staging": 0, "worktree": 0, "untracked": 0, "conflicts": 0}
+    records = iter(output.split("\0"))
+    for record in records:
+        if not record:
+            break
+        xy = record[:2]
+        index, worktree = xy
+        if index in "RC" or worktree in "RC":
+            next(records, None)  # A rename or copy has a second path in -z output.
+        if xy == "??":
+            counts["untracked"] += 1
+            counts["worktree"] += 1
+            continue
+        if xy in {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}:
+            counts["conflicts"] += 1
+        counts["staging"] += index != " "
+        counts["worktree"] += worktree != " "
+    return counts
+
+
+def list_repos(args, data):
+    rows = []
+    for url, repo in sorted(data["repositories"].items()):
+        clones = []
+        for path, clone in sorted(repo["local_clones"].items()):
+            state = disk_state(Path(path), clone.get("clone_url", repo["clone_url"]))
+            if not args.missing or state == "missing":
+                row = {**clone, "path": path, "state": state}
+                if state == "present":
+                    row["git_status"] = worktree_status(Path(path))
+                clones.append(row)
+        if clones or not args.missing:
+            rows.append({**repo, "url": url, "local_clones": clones})
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=True, indent=2))
+        return
+    for repo in rows:
+        print(repo["url"])
+        for clone in repo["local_clones"]:
+            suffix = ""
+            if "git_status" in clone:
+                counts = clone["git_status"]
+                if counts is None:
+                    suffix = "  [git status unavailable]"
+                elif any(counts.values()):
+                    details = ", ".join(
+                        f"{name} {count}" for name, count in counts.items() if count
+                    )
+                    suffix = f"  [dirty: {details}]"
+            print(f"  {clone['state']:<8} {clone['path']}{suffix}")
+
+
+def browse(args, data):
+    paths = {}
+    for url, repo in sorted(data["repositories"].items()):
+        for path, clone in sorted(repo["local_clones"].items()):
+            address = clone.get("clone_url", repo["clone_url"])
+            if disk_state(Path(path), address) == "present":
+                escaped_path = json.dumps(path, ensure_ascii=False)[1:-1]
+                escaped_url = json.dumps(url, ensure_ascii=False)[1:-1]
+                paths[f"{escaped_path}\t{escaped_url}"] = (path, address)
+    if not paths:
+        raise CatalogError("no registered local clones are available")
+    try:
+        result = subprocess.run(
+            ["fzf", "--read0", "--print0", "--no-multi"],
+            input=os.fsencode("\0".join(paths) + "\0"),
+            stdout=subprocess.PIPE,
+            check=False,
+        )
+    except FileNotFoundError as error:
+        raise CatalogError("browse requires fzf on PATH") from error
+    if result.returncode in {1, 130}:
+        return result.returncode
+    if result.returncode:
+        raise CatalogError(f"fzf exited with status {result.returncode}")
+    selection = paths.get(os.fsdecode(result.stdout).removesuffix("\0"))
+    if selection is None:
+        raise CatalogError("fzf did not return a single registered clone")
+    path, address = selection
+    if disk_state(Path(path), address) != "present":
+        raise CatalogError("selected worktree is no longer available")
+    sys.stdout.buffer.write(os.fsencode(path) + (b"\0" if args.print0 else b"\n"))
+
+
+def worktrees(roots):
+    seen = set()
+
+    def raise_error(error):
+        raise error
+
+    for root in roots:
+        root = local_path(root)
+        if not root.is_dir():
+            raise CatalogError(f"not a directory: {root}")
+        for path, dirs, _ in os.walk(root, onerror=raise_error):
+            candidate = Path(path)
+            if is_worktree(candidate):
+                dirs.clear()
+                if candidate not in seen:
+                    seen.add(candidate)
+                    yield candidate
+            else:
+                dirs[:] = sorted(name for name in dirs if name != ".git")
+
+
+def scan(args, data, *, discover):
+    repos = data["repositories"]
+    index = path_index(repos)
+    changed = False
+    had_error = False
+    for path in worktrees(args.roots):
+        owner = index.get(str(path))
+        if owner is not None and not discover:
+            continue
+        try:
+            url, address = get_origin(path)
+        except CatalogError as error:
+            if owner is None:
+                print(f"{path}\t{error}")
+            continue
+        if owner is not None:
+            expected = repos[owner]["local_clones"][str(path)].get(
+                "clone_url", repos[owner]["clone_url"]
+            )
+            if url != remote_address(expected)[0]:
+                print(
+                    f"gitbkm: {path}: origin differs from the catalog", file=sys.stderr
+                )
+                had_error = True
+            continue
+        status = "known repository" if url in repos else "new repository"
+        print(f"{path}\t{url}\t{status}")
+        if discover and not args.dry_run:
+            register(repos, index, path, url, address)
+            changed = True
+    if changed:
+        save(data)
+    return int(had_error)
+
+
+def clone_repo(args, data):
+    repos = data["repositories"]
+    url, address = remote_address(args.url)
+    repo = repos.get(url)
+    if args.path:
+        path = local_path(args.path)
+    elif repo and len(repo["local_clones"]) == 1:
+        path = Path(next(iter(repo["local_clones"])))
+    else:
+        raise CatalogError(
+            "specify PATH when the repository has zero or multiple clone paths"
+        )
+    key = str(path)
+    index = path_index(repos)
+    if key in index and index[key] != url:
+        raise CatalogError("path already belongs to another repository")
+    if os.path.lexists(path):
+        raise CatalogError(f"target already exists: {path}")
+
+    if repo:
+        address = repo["local_clones"].get(key, {}).get("clone_url", repo["clone_url"])
+    remote_address(address)
+    register(repos, index, path, url, address)
+    save(data)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.mkdir(exist_ok=False)
+    options = [f"--branch={args.branch}"] if args.branch else []
+    result = git(
+        path.parent,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.https.allow=always",
+        "-c",
+        "protocol.ssh.allow=always",
+        "-c",
+        "protocol.file.allow=always",
+        "clone",
+        "--no-local",
+        *options,
+        "--",
+        address,
+        str(path),
+    )
+    if result.returncode:
+        try:
+            path.rmdir()
+        except OSError:
+            pass
+        raise CatalogError(result.stderr.strip() or "git clone failed")
+    snapshot(path, repos[url]["local_clones"][key])
+    save(data)
+    print(path)
+
+
+def check_drop(path):
+    if not (path / ".git").is_dir() or (path / ".git").is_symlink():
+        raise CatalogError("drop requires a standalone worktree")
+    worktree_list = git_value(path, "worktree", "list", "--porcelain", "-z")
+    if (
+        worktree_list is None
+        or sum(field.startswith("worktree ") for field in worktree_list.split("\0"))
+        != 1
+    ):
+        raise CatalogError("cannot drop a repository with linked worktrees")
+    status = git_value(
+        path,
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+        "--ignored=matching",
+        "--ignore-submodules=none",
+    )
+    if status != "":
+        raise CatalogError(
+            "worktree has local files or changes, or Git could not verify it"
+        )
+    if git(path, "show-ref", "--verify", "--quiet", "refs/stash").returncode != 1:
+        raise CatalogError("worktree has a stash, or Git could not verify it")
+    tracked = git_value(path, "ls-files", "--stage", "-z")
+    if tracked is None:
+        raise CatalogError("Git could not verify the index")
+    if any(entry.startswith("160000 ") for entry in tracked.split("\0")):
+        raise CatalogError("drop requires a repository without submodules")
+    unpublished = git_value(
+        path,
+        "rev-list",
+        "--max-count=1",
+        "HEAD",
+        "--branches",
+        "--tags",
+        "--not",
+        "--remotes=origin",
+    )
+    if unpublished != "":
+        raise CatalogError("local commits are not covered by known origin branches")
+
+
+def trash(path):
+    if sys.platform != "darwin":
+        raise CatalogError("drop requires the macOS Trash")
+    script = """
+ObjC.import('Foundation');
+function run(argv) {
+    const url = $.NSURL.fileURLWithPath(argv[0]);
+    const error = Ref();
+    const ok = $.NSFileManager.defaultManager.trashItemAtURLResultingItemURLError(url, null, error);
+    if (!ok) throw Error(ObjC.unwrap(error[0].localizedDescription));
+}
+"""
+    result = subprocess.run(
+        ["/usr/bin/osascript", "-l", "JavaScript", "-e", script, str(path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode:
+        raise CatalogError(result.stderr.strip() or "could not move the clone to Trash")
+
+
+def drop(args, data):
+    path = local_path(args.path)
+    repos = data["repositories"]
+    owner = path_index(repos).get(str(path))
+    if owner is None:
+        raise CatalogError("path is not registered")
+    repo = repos[owner]
+    entry = repo["local_clones"][str(path)]
+    if disk_state(path, entry.get("clone_url", repo["clone_url"])) != "present":
+        raise CatalogError("path does not contain the registered clone")
+    check_drop(path)
+    snapshot(path, entry)
+    save(data)
+    trash(path)
+    print(path)
+
+
+def forget(args, data):
+    repos = data["repositories"]
+    if is_url(args.target):
+        url, _ = remote_address(args.target)
+        if url not in repos:
+            raise CatalogError("repository is not registered")
+        if repos[url]["local_clones"]:
+            raise CatalogError(
+                "forget each registered path before forgetting its repository"
+            )
+        del repos[url]
+    else:
+        path = str(local_path(args.target))
+        owner = path_index(repos).get(path)
+        if owner is None:
+            raise CatalogError("path is not registered")
+        del repos[owner]["local_clones"][path]
+    save(data)
+
+
+def parser():
+    root = argparse.ArgumentParser(prog="gitbkm", description=__doc__)
+    commands = root.add_subparsers(dest="command", required=True)
+    command = commands.add_parser("add", help="register a clone path or bookmark a URL")
+    command.add_argument("target", metavar="PATH|URL")
+    command.add_argument("--url", help="associate a path with this repository URL")
+    command.set_defaults(run=add)
+    command = commands.add_parser(
+        "list", aliases=["status"], help="list repositories and clone status"
+    )
+    command.add_argument("--missing", action="store_true")
+    command.add_argument("--json", action="store_true")
+    command.set_defaults(run=list_repos)
+    command = commands.add_parser(
+        "browse",
+        aliases=["browser"],
+        help="choose a local clone with fzf and print its path",
+    )
+    command.add_argument(
+        "--print0", action="store_true", help="terminate the path with NUL"
+    )
+    command.set_defaults(run=browse)
+    command = commands.add_parser(
+        "discover", help="register clones under the given roots"
+    )
+    command.add_argument("roots", metavar="ROOT", nargs="+")
+    command.add_argument("--dry-run", action="store_true")
+    command.set_defaults(run=lambda args, data: scan(args, data, discover=True))
+    command = commands.add_parser(
+        "orphan", help="find Git worktrees with unregistered paths"
+    )
+    command.add_argument("roots", metavar="ROOT", nargs="+")
+    command.set_defaults(run=lambda args, data: scan(args, data, discover=False))
+    command = commands.add_parser(
+        "clone", help="clone or restore a repository at a local path"
+    )
+    command.add_argument("url", metavar="URL")
+    command.add_argument("path", metavar="PATH", nargs="?")
+    command.add_argument("--branch")
+    command.set_defaults(run=clone_repo)
+    command = commands.add_parser(
+        "drop", help="move a registered local clone to macOS Trash"
+    )
+    command.add_argument("path", metavar="PATH")
+    command.set_defaults(run=drop)
+    command = commands.add_parser(
+        "forget", help="remove a path or URL from the catalog"
+    )
+    command.add_argument("target", metavar="PATH|URL")
+    command.set_defaults(run=forget)
+    return root
+
+
+def main():
+    args = parser().parse_args()
+    try:
+        with catalog() as data:
+            if args.run is not browse:
+                return args.run(args, data) or 0
+        return browse(args, data) or 0
+    except (CatalogError, OSError, ValueError) as error:
+        print(f"gitbkm: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
