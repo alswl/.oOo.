@@ -66,3 +66,10 @@ fi
 
 export PATH
 # PATH }}}
+
+
+# Login-shell snippets.
+for profile_snippet in "$HOME"/.zprofile.d/*.zsh(N-.); do
+  source "$profile_snippet"
+done
+unset profile_snippet
