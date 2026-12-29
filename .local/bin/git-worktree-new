@@ -2,11 +2,11 @@
 
 # create a new git worktree under .claude/worktrees
 
-sync_environment=true
+init_options=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --no-sync) sync_environment=false ;;
+        --no-sync) init_options=(--no-sync) ;;
         -h|--help)
             echo 'Usage: git-worktree-new [--no-sync]'
             echo 'Create a worktree and local submodules; copy matching uv environments or sync offline.'
@@ -16,6 +16,7 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 
+script=$(readlink -f "${BASH_SOURCE[0]}") || exit 1
 root=$(git rev-parse --show-toplevel) || exit 1
 cd "$root" || exit 1
 
@@ -29,173 +30,6 @@ fi
 
 git worktree add -b "$name" ".claude/worktrees/$name" || exit 1
 
-copy_root_symlinks() (
-    local source="$1" target="$2" link dest link_target part depth
-    local -a parts
-    shopt -s dotglob nullglob
-
-    for link in "$source"/*; do
-        [[ -L "$link" ]] || continue
-        dest="$target/${link##*/}"
-        [[ ! -e "$dest" && ! -L "$dest" ]] || continue
-        link_target=$(readlink -n -- "$link" && printf '.') || return 1
-        link_target=${link_target%.}
-
-        # Relative targets inside the repo should follow the new checkout.
-        # Anchor paths that leave the repo so they still reach the shared target.
-        if [[ "$link_target" != /* ]]; then
-            depth=0
-            IFS=/ read -r -d '' -a parts < <(printf '%s\0' "$link_target")
-            for part in "${parts[@]}"; do
-                case "$part" in
-                    ''|.) ;;
-                    ..) ((depth -= 1)) ;;
-                    *) ((depth += 1)) ;;
-                esac
-                if (( depth < 0 )); then
-                    link_target="$source/$link_target"
-                    break
-                fi
-            done
-        fi
-
-        ln -s -- "$link_target" "$dest" || return 1
-    done
-    return 0
-)
-
-copy_environment() {
-    local source="$1" target="$2"
-    [[ -x "$source/.venv/bin/python" && ! -L "$source/.venv" && ! -e "$target/.venv" ]] || return 2
-    cmp -s "$source/uv.lock" "$target/uv.lock" &&
-        cmp -s "$source/pyproject.toml" "$target/pyproject.toml" || return 2
-
-    "$source/.venv/bin/python" -IB - "$source" "$target" <<'PY'
-import importlib.metadata
-import os
-from pathlib import Path
-import re
-import shlex
-import shutil
-import subprocess
-import sys
-
-try:
-    import tomllib
-except ImportError:
-    sys.exit(2)
-
-source, target = map(Path, sys.argv[1:])
-old, new = source / ".venv", target / ".venv"
-
-def normalize(name):
-    return re.sub(r"[-_.]+", "-", name).lower()
-
-# An installed environment may be stale even when its lockfile is unchanged.
-locked = {}
-for package in tomllib.loads((source / "uv.lock").read_text())["package"]:
-    if "version" in package:
-        locked.setdefault(normalize(package["name"]), set()).add(package["version"])
-for distribution in importlib.metadata.distributions():
-    versions = locked.get(normalize(distribution.metadata["Name"]))
-    if versions is not None and distribution.version not in versions:
-        print(f"git-worktree-new: source environment has stale {distribution.metadata['Name']}; trying offline sync", file=sys.stderr)
-        sys.exit(2)
-
-try:
-    shutil.copytree(old, new, symlinks=True,
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    # Virtual environments contain absolute script, editable-source and metadata paths.
-    for path in new.rglob("*"):
-        if path.is_symlink():
-            link = os.readlink(path)
-            if link == str(source) or link.startswith(str(source) + os.sep):
-                path.unlink()
-                path.symlink_to(str(target) + link[len(str(source)):])
-            continue
-        if not path.is_file():
-            continue
-        if (path.parent != new / "bin" and path.suffix not in (".pth", ".egg-link")
-                and path.name not in ("pyvenv.cfg", "direct_url.json", "RECORD", "uv_cache.json")):
-            continue
-        data = path.read_bytes()
-        if b"\0" not in data:
-            updated = data.replace(source.as_uri().encode(), target.as_uri().encode())
-            updated = updated.replace(os.fsencode(source), os.fsencode(target))
-            if path.parent == new / "bin":
-                first, separator, body = updated.partition(b"\n")
-                shebang = re.fullmatch(rb"#!(" + re.escape(os.fsencode(new / "bin"))
-                                      + rb"/python[\d.]*)(?: (.*))?", first)
-                if shebang:
-                    command = shlex.quote(os.fsdecode(shebang[1]))
-                    if shebang[2]:
-                        command += " " + shlex.join(shlex.split(os.fsdecode(shebang[2])))
-                    updated = (f'#!/bin/sh\n\'\'\'exec\' {command} "$0" "$@"\n\' \'\'\'\n'.encode()
-                               + body)
-            if updated != data:
-                path.write_bytes(updated)
-
-    env = dict(os.environ)
-    env.pop("VIRTUAL_ENV", None)
-    env.pop("UV_PROJECT_ENVIRONMENT", None)
-    subprocess.run(["uv", "pip", "check", "--offline", "--python", str(new / "bin/python")],
-                   env=env, check=True)
-except (OSError, subprocess.CalledProcessError) as error:
-    print(f"git-worktree-new: copied environment failed validation at {new}: {error}; retained for inspection", file=sys.stderr)
-    sys.exit(1)
-print(f"git-worktree-new: copied environment to {new} (no downloads)", file=sys.stderr)
-PY
-}
-
-sync_uv() {
-    local source="$1" target="$2"
-    local copied=0
-    local -a python=() groups=()
-    [[ "$sync_environment" == true && -f "$target/uv.lock" ]] || return 0
-    copy_environment "$source" "$target" || copied=$?
-    [[ "$copied" == 0 ]] && return 0
-    [[ "$copied" == 2 ]] || return 1
-    # Reuse the source interpreter so version-specific wheels hit the cache.
-    [[ -x "$source/.venv/bin/python" ]] && python=(--python "$source/.venv/bin/python")
-    [[ "${target##*/}" == .lbkit ]] && groups=(--no-dev)
-    env -u VIRTUAL_ENV UV_PROJECT_ENVIRONMENT="$target/.venv" \
-        uv sync --locked --offline --no-python-downloads "${python[@]}" "${groups[@]}" --project "$target" || {
-        printf 'git-worktree-new: offline uv initialization failed at %s; worktree retained (no online fallback)\n' "$target" >&2
-        return 1
-    }
-}
-
-# Each submodule gets its own checkout at the recorded commit, using local objects.
-# Recurse through source checkouts so nested submodules never need cloning or fetching.
-prepare_submodules() {
-    local source="$1" target="$2" sub commit
-    [[ -f "$target/.gitmodules" ]] || return 0
-    while IFS= read -r sub; do
-        [[ -n "$sub" ]] || continue
-        commit="$(git -C "$target" rev-parse "HEAD:$sub")" || return 1
-        if [[ ! -e "$source/$sub/.git" ]] ||
-            ! git -C "$source/$sub" cat-file -e "$commit^{commit}" 2>/dev/null; then
-            printf 'git-worktree-new: skipping submodule %s (required commit unavailable locally); initialize it manually if needed\n' "$target/$sub" >&2
-            continue
-        fi
-        mkdir -p "$(dirname "$target/$sub")" || return 1
-        git -C "$source/$sub" worktree add --detach "$target/$sub" "$commit" || return 1
-        prepare_submodules "$source/$sub" "$target/$sub" || return 1
-        sync_uv "$source/$sub" "$target/$sub" || return 1
-    done < <(git config -f "$target/.gitmodules" --get-regexp '^submodule\..*\.path$' | sed 's/^[^[:space:]]*[[:space:]]//')
-}
-
 wt="$root/.claude/worktrees/$name"
-if ! prepare_submodules "$root" "$wt"; then
-    printf 'git-worktree-new: worktree initialization failed; worktree retained at %s\n' "$wt" >&2
-    exit 1
-fi
-
-sync_uv "$root" "$wt" || exit 1
-
-if ! copy_root_symlinks "$root" "$wt"; then
-    printf 'git-worktree-new: could not copy root symlinks; worktree retained at %s\n' "$wt" >&2
-    exit 1
-fi
-
+"${script%/*}/git-worktree-init" "${init_options[@]}" -- "$root" "$wt" || exit 1
 echo "created: $wt"

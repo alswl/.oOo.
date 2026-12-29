@@ -92,12 +92,19 @@ mjolnir、slate 和 amethyst（→ Phoenix）。
 | `git-code-numbers-by-authors` | 按作者统计代码量            |
 | `git-repo-archive`            | 确认仓库可还原后，将其替换为 README.md + archive.json；自定义 Git hooks 不会保留（有忽略文件时需确认，`--discard-ignored` 跳过）。`--force` 跳过可恢复性检查，把原仓库移入废纸篓，只留下 archive.json。此记录无法用 `git-repo-unarchive` 恢复。 |
 | `git-repo-unarchive`          | 从 archive.json 还原仓库 |
-| `git-worktree-new`            | 创建 worktree，使用本地 Git 对象独立检出子模块；主仓与子模块的 uv 环境优先从源 checkout 拷贝，否则离线初始化（`--no-sync` 跳过）；缺少本地 Git 对象的子模块提示并跳过，依赖缓存不足时报错且不联网回退 |
+| `git-worktree-new`            | 在 `.claude/worktrees` 下创建工作树，然后调用 `git-worktree-init` |
+| `git-worktree-init`           | 初始化已有工作树，用本地 Git 对象检出子模块，并复制根目录符号链接。uv 环境优先从源检出复制，否则离线同步。两个命令都可用 `--no-sync` 跳过 uv 初始化。 |
 | `homebrew-using-mirror`       | 一键切换 Homebrew 镜像源    |
 | `check-brew-cask-upgrade`     | 快速检查 Homebrew cask 更新 |
 | `terminfo-remote-install` · `-{ghostty,kitty}` | 把本机终端 terminfo 装到 ssh 主机，解决远程 ncurses 程序 `TERM` 无法初始化的报错 |
 
 `gwtncd` 创建并进入工作树。通过 `gwtncd_register <函数名>` 注册本机信任的扩展。扩展接收新工作树的绝对路径，并在进入目录前运行。用 `gwtncd --no-sync` 跳过依赖初始化和扩展。Vease 的扩展只链接已有的 Chromium 用户缓存。
+
+如果工作树由 Orca 创建，把下面这条命令填入 **Project Settings → Hooks & cleanup** 的 Setup script。 [Orca Hook 文档](https://orca.dev/docs/model/orca-yaml#setup-archive-and-command-selection)
+
+```bash
+"$HOME/.local/bin/git-worktree-init" "$ORCA_ROOT_PATH" "$ORCA_WORKTREE_PATH"
+```
 
 ### 桌面粘合剂
 

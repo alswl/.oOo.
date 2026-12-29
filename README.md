@@ -98,12 +98,19 @@ and WeRead.
 | `git-code-numbers-by-authors` | Count lines of code by author            |
 | `git-repo-archive`            | Replace a restorable repo with README.md + archive.json; custom Git hooks are not preserved (`--discard-ignored` skips the ignored-files prompt). `--force` skips recoverability checks, moves the checkout to Trash, and leaves only an archive.json that cannot be restored by `git-repo-unarchive`. |
 | `git-repo-unarchive`          | Restore an archived repo from its archive.json |
-| `git-worktree-new`            | Create a worktree and independent submodule checkouts using local Git objects; copy matching uv environments from the source checkout, else sync offline (including submodules); `--no-sync` skips dependency initialization |
+| `git-worktree-new`            | Create a worktree under `.claude/worktrees` and run `git-worktree-init` |
+| `git-worktree-init`           | Initialize an existing linked worktree with local submodule checkouts and root symlinks. Copy matching uv environments or sync offline. Both commands accept `--no-sync` to skip uv setup. |
 | `homebrew-using-mirror`       | Switch Homebrew to a mirror              |
 | `check-brew-cask-upgrade`     | Quickly check for Homebrew cask upgrades |
 | `terminfo-remote-install` · `-{ghostty,kitty}` | Install the local terminal terminfo on ssh hosts, fixing `TERM` init errors in remote ncurses programs |
 
 `gwtncd` creates and enters a worktree. Register trusted local functions with `gwtncd_register <function>`. Each function receives the new worktree's absolute path before the shell enters it. Use `gwtncd --no-sync` to skip dependency setup and extensions. The Vease extension links an existing user-level Chromium cache.
+
+For a worktree created by Orca, use this as the Setup script under **Project Settings → Hooks & cleanup**. [Orca hook documentation](https://orca.dev/docs/model/orca-yaml#setup-archive-and-command-selection)
+
+```bash
+"$HOME/.local/bin/git-worktree-init" "$ORCA_ROOT_PATH" "$ORCA_WORKTREE_PATH"
+```
 
 ### Desktop glue
 
