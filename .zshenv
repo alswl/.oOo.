@@ -26,7 +26,7 @@ LS_COLORS='rs=0:di=01;34:ln=01;36:mh=00:pi=40;33:so=01;35:do=01;35:bd=40;33;01:c
 export LS_COLORS
 
 # golang
-export GOPATH=$HOME/dev/go
+export GOPATH=$HOME/go
 export GO111MODULE=on
 export GOPROXY="https://goproxy.cn,https://mirrors.aliyun.com/goproxy,direct"
 export GOPRIVATE="github.com/alswl/go-*"

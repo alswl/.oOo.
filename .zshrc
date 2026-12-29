@@ -145,8 +145,8 @@ bindkey -M vicmd 'j' history-substring-search-down
 
 ## golang
 
-alias loadgopathdev="export GOPATH=${HOME}/dev/go"
-alias savegopathdevenv="echo 'export GOPATH=\$HOME/dev/go' >> .env"
+alias loadgopathdev="export GOPATH=${HOME}/go"
+alias savegopathdevenv="echo 'export GOPATH=\$HOME/go' >> .env"
 # loadgoXXX aliases for each brew-installed go@X.Y (Apple Silicon)
 for _go in 1.16 1.17 1.18 1.19 1.20 1.21 1.22 1.23 1.24 1.25; do
 	[ -f /opt/homebrew/opt/go@$_go/bin/go ] && \
