@@ -3,15 +3,28 @@
 # create a new git worktree under .claude/worktrees
 
 init_options=()
+keyword=''
+alnum=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --no-sync) init_options=(--no-sync) ;;
         -h|--help)
-            echo 'Usage: git-worktree-new [--no-sync]'
+            echo 'Usage: git-worktree-new [--no-sync] [keyword]'
             echo 'Create a worktree and local submodules; copy matching uv environments or sync offline.'
+            echo 'A keyword uses letters, digits, underscores or hyphens, starts with a letter or digit, and gets a four-letter suffix.'
             exit 0 ;;
-        *) printf 'Unknown option: %s\n' "$1" >&2; exit 2 ;;
+        -*) printf 'Unknown option: %s\n' "$1" >&2; exit 2 ;;
+        *)
+            if [[ -n "$keyword" ]]; then
+                printf 'git-worktree-new: expected at most one keyword\n' >&2
+                exit 2
+            fi
+            if [[ "$1" != [$alnum]* || "$1" == *[!${alnum}_-]* ]]; then
+                printf 'git-worktree-new: invalid keyword: %s\n' "$1" >&2
+                exit 2
+            fi
+            keyword="$1" ;;
     esac
     shift
 done
@@ -21,11 +34,32 @@ root=$(git rev-parse --show-toplevel) || exit 1
 cd "$root" || exit 1
 
 name=''
-if [[ -r /usr/share/dict/words ]] && command -v shuf >/dev/null 2>&1; then
-    name="$(shuf -n 200 /usr/share/dict/words | LC_ALL=C grep -E '^[a-z]{3,9}$' | head -n 3 | paste -sd- -)"
-fi
-if [[ ! "$name" =~ ^[a-z]{3,9}(-[a-z]{3,9}){2}$ ]]; then
-    printf -v name 'wt-%04x%04x' "$RANDOM" "$RANDOM"
+if [[ -n "$keyword" ]]; then
+    alphabet=abcdefghijklmnopqrstuvwxyz
+    for ((attempt = 0; attempt < 10; attempt++)); do
+        suffix=''
+        for ((letter = 0; letter < 4; letter++)); do
+            suffix+="${alphabet:RANDOM % 26:1}"
+        done
+        candidate="$keyword-$suffix"
+        target=".claude/worktrees/$candidate"
+        if [[ ! -e "$target" && ! -L "$target" ]] &&
+            ! git show-ref --verify --quiet "refs/heads/$candidate"; then
+            name="$candidate"
+            break
+        fi
+    done
+    if [[ -z "$name" ]]; then
+        printf 'git-worktree-new: could not find an unused name for keyword: %s\n' "$keyword" >&2
+        exit 1
+    fi
+else
+    if [[ -r /usr/share/dict/words ]] && command -v shuf >/dev/null 2>&1; then
+        name="$(shuf -n 200 /usr/share/dict/words | LC_ALL=C grep -E '^[a-z]{3,9}$' | head -n 3 | paste -sd- -)"
+    fi
+    if [[ ! "$name" =~ ^[a-z]{3,9}(-[a-z]{3,9}){2}$ ]]; then
+        printf -v name 'wt-%04x%04x' "$RANDOM" "$RANDOM"
+    fi
 fi
 
 git worktree add -b "$name" ".claude/worktrees/$name" || exit 1

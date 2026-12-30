@@ -98,7 +98,7 @@ mjolnir、slate 和 amethyst（→ Phoenix）。
 | `check-brew-cask-upgrade`     | 快速检查 Homebrew cask 更新 |
 | `terminfo-remote-install` · `-{ghostty,kitty}` | 把本机终端 terminfo 装到 ssh 主机，解决远程 ncurses 程序 `TERM` 无法初始化的报错 |
 
-`gwtncd` 创建并进入工作树。通过 `gwtncd_register <函数名>` 注册本机信任的扩展。扩展接收新工作树的绝对路径，并在进入目录前运行。用 `gwtncd --no-sync` 跳过依赖初始化和扩展。Vease 的扩展只链接已有的 Chromium 用户缓存。
+用 `gwtn [关键字]` 创建工作树，或用 `gwtncd [关键字]` 创建并进入工作树。例如，关键字 `fix-login` 会为分支和目录生成类似 `fix-login-qvtx` 的名字，末尾是四个随机字母。通过 `gwtncd_register <函数名>` 注册本机信任的扩展。扩展接收新工作树的绝对路径，并在进入目录前运行。用 `gwtncd --no-sync` 跳过依赖初始化和扩展。Vease 的扩展只链接已有的 Chromium 用户缓存。
 
 如果工作树由 Orca 创建，把下面这条命令填入 **Project Settings → Hooks & cleanup** 的 Setup script。 [Orca Hook 文档](https://orca.dev/docs/model/orca-yaml#setup-archive-and-command-selection)
 

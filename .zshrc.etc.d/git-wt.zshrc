@@ -71,6 +71,7 @@ gwtncd() {
   out="$(git-worktree-new "$@")" || return
   printf '%s\n' "$out"
 
+  [[ "$out" == 'Usage: '* ]] && return 0
   dir="${out##*created: }"
   [[ -d "$dir" ]] || return 1
 

@@ -104,7 +104,7 @@ and WeRead.
 | `check-brew-cask-upgrade`     | Quickly check for Homebrew cask upgrades |
 | `terminfo-remote-install` · `-{ghostty,kitty}` | Install the local terminal terminfo on ssh hosts, fixing `TERM` init errors in remote ncurses programs |
 
-`gwtncd` creates and enters a worktree. Register trusted local functions with `gwtncd_register <function>`. Each function receives the new worktree's absolute path before the shell enters it. Use `gwtncd --no-sync` to skip dependency setup and extensions. The Vease extension links an existing user-level Chromium cache.
+Use `gwtn [keyword]` to create a worktree or `gwtncd [keyword]` to create and enter it. A keyword like `fix-login` gives the branch and directory a name such as `fix-login-qvtx`, with a random four-letter suffix. Register trusted local functions with `gwtncd_register <function>`. Each function receives the new worktree's absolute path before the shell enters it. Use `gwtncd --no-sync` to skip dependency setup and extensions. The Vease extension links an existing user-level Chromium cache.
 
 For a worktree created by Orca, use this as the Setup script under **Project Settings → Hooks & cleanup**. [Orca hook documentation](https://orca.dev/docs/model/orca-yaml#setup-archive-and-command-selection)
 
